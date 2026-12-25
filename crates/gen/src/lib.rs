@@ -23,7 +23,8 @@ pub struct Field { pub code: u32, pub name: &'static str, pub ty: &'static str, 
 #[derive(Debug)]
 pub struct Event { pub code: u32, pub name: &'static str, pub fields: &'static [Field] }
 
-include!(concat!(env!("OUT_DIR"), "/tables.rs")); // defines: static CLUSTERS: &[Cluster] (sorted by code)
+// defines: static CLUSTERS: &[Cluster] (sorted by code), static GLOBAL_STRUCTS: &[Struct]
+include!(concat!(env!("OUT_DIR"), "/tables.rs"));
 
 /// Look up a cluster by its Matter cluster id.
 pub fn cluster(code: u32) -> Option<&'static Cluster> {
@@ -34,8 +35,10 @@ impl Cluster {
     pub fn find_command_ci(&self, name: &str) -> Option<&'static Cmd> {
         self.commands.iter().find(|c| c.name.eq_ignore_ascii_case(name))
     }
+    /// The cluster's own struct of that name, else the IDL-wide one: types like
+    /// SemanticTagStruct are declared once, outside every cluster.
     pub fn find_struct(&self, name: &str) -> Option<&'static Struct> {
-        self.structs.iter().find(|s| s.name == name)
+        self.structs.iter().chain(GLOBAL_STRUCTS).find(|s| s.name == name)
     }
     pub fn attr(&self, code: u32) -> Option<&'static Attr> {
         self.attributes.iter().find(|a| a.code == code)
@@ -60,6 +63,69 @@ mod tests {
             CLUSTERS.windows(2).all(|w| w[0].code < w[1].code),
             "CLUSTERS must be strictly ascending by code (also rules out duplicates)"
         );
+    }
+
+    /// The generated tables against a line count over the IDL that shares no code
+    /// with build.rs, which drops whatever it fails to recognize without a word.
+    #[test]
+    fn nothing_in_the_idl_is_dropped() {
+        let idl = include_str!("../idl/controller-clusters-V1.6.0.0.matter");
+        let (mut clusters, mut attrs, mut cmds, mut structs, mut events, mut fields) = (0, 0, 0, 0, 0, 0);
+        let mut in_fields = false;
+        for line in idl.lines().map(str::trim) {
+            // The keyword, if any, comes before the name: only look there.
+            let decl = line.split(['=', '(', '{']).next().unwrap();
+            let has = |kw: &str| decl.split(' ').any(|w| w == kw);
+            if line.starts_with('/') || line.starts_with('*') {
+                continue;
+            } else if line.ends_with('{') {
+                clusters += has("cluster") as usize;
+                structs += has("struct") as usize;
+                // "event access(read: administer) Name = N {" still has it up front.
+                events += has("event") as usize;
+                in_fields = has("struct") || has("event");
+            } else if line == "}" {
+                in_fields = false;
+            } else if line.ends_with(';') && line.contains(" = ") {
+                attrs += has("attribute") as usize;
+                cmds += has("command") as usize;
+                fields += in_fields as usize;
+            }
+        }
+
+        let per_cluster = |n: fn(&Cluster) -> usize| CLUSTERS.iter().map(n).sum::<usize>();
+        let len = |ss: &[Struct]| ss.iter().map(|s| s.fields.len()).sum::<usize>();
+        assert_eq!(CLUSTERS.len(), clusters);
+        assert_eq!(per_cluster(|c| c.attributes.len()), attrs);
+        assert_eq!(per_cluster(|c| c.commands.len()), cmds);
+        assert_eq!(per_cluster(|c| c.structs.len()) + GLOBAL_STRUCTS.len(), structs);
+        assert_eq!(per_cluster(|c| c.events.len()), events);
+        assert_eq!(
+            CLUSTERS.iter().map(|c| len(c.structs)).sum::<usize>()
+                + per_cluster(|c| c.events.iter().map(|e| e.fields.len()).sum())
+                + len(GLOBAL_STRUCTS),
+            fields
+        );
+        assert!(clusters > 100 && fields > 1000, "the count itself must see the IDL");
+    }
+
+    #[test]
+    fn attribute_list_survives_in_every_cluster() {
+        // Its name contains the "attribute" keyword, which once split it away.
+        for c in CLUSTERS {
+            let a = c.attr(65531).unwrap_or_else(|| panic!("{} lacks attributeList", c.name));
+            assert_eq!((a.name, a.ty, a.is_list), ("attributeList", "attrib_id", true));
+        }
+    }
+
+    #[test]
+    fn global_structs_resolve_from_any_cluster() {
+        // Descriptor.tagList (29/4) is a list of the global SemanticTagStruct.
+        let c = cluster(29).expect("Descriptor");
+        assert_eq!(c.attr(4).unwrap().ty, "SemanticTagStruct");
+        assert!(c.structs.iter().all(|s| s.name != "SemanticTagStruct"));
+        let tag = c.find_struct("SemanticTagStruct").expect("global fallback");
+        assert!(tag.fields.iter().any(|f| f.name == "namespaceID" && f.code == 1));
     }
 
     #[test]

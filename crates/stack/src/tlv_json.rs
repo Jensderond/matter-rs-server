@@ -598,6 +598,27 @@ mod tests {
     }
 
     #[test]
+    fn named_conversion_names_the_fields_of_global_structs() {
+        // Thermostat (513) AtomicResponse.attributeStatus (1) lists the IDL-wide
+        // AtomicAttributeStatusStruct, which no cluster declares itself.
+        let cluster = matter_rs_gen::cluster(513).unwrap();
+        let resp = cluster.find_struct("AtomicResponse").unwrap();
+        let bytes = build(|w| {
+            w.start_struct(&TLVTag::Anonymous).unwrap();
+            w.u8(&TLVTag::Context(0), 0).unwrap();
+            w.start_array(&TLVTag::Context(1)).unwrap();
+            w.start_struct(&TLVTag::Anonymous).unwrap();
+            w.u32(&TLVTag::Context(0), 80).unwrap();
+            w.u8(&TLVTag::Context(1), 0).unwrap();
+            w.end_container().unwrap();
+            w.end_container().unwrap();
+            w.end_container().unwrap();
+        });
+        let v = tlv_to_json_named(&TLVElement::new(&bytes), resp.fields, cluster).unwrap();
+        assert_eq!(v, json!({"statusCode": 0, "attributeStatus": [{"attributeID": 80, "statusCode": 0}]}));
+    }
+
+    #[test]
     fn uppercase_idl_type_names_are_recognized_on_read() {
         // MediaPlayback StateChanged declares `EPOCH_US startTime = 1` in caps,
         // and gen keeps that spelling; it must come out raw exactly like

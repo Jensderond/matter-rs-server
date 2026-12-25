@@ -30,8 +30,8 @@ fn main() {
     println!("cargo:rerun-if-changed=idl/controller-clusters-V1.6.0.0.matter");
     println!("cargo:rerun-if-changed=build.rs");
     let src = std::fs::read_to_string("idl/controller-clusters-V1.6.0.0.matter").unwrap();
-    let clusters = parse(&src);
-    let out = render(&clusters);
+    let (clusters, globals) = parse(&src);
+    let out = render(&clusters, &globals);
     let dest = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("tables.rs");
     std::fs::write(dest, out).unwrap();
 }
@@ -64,8 +64,10 @@ fn parse_field(line: &str) -> Option<Field> {
     Some(Field { code, name, ty, is_list, optional, nullable })
 }
 
-fn parse(src: &str) -> Vec<Cluster> {
+/// -> (clusters, structs declared outside any cluster)
+fn parse(src: &str) -> (Vec<Cluster>, Vec<(String, Vec<Field>)>) {
     let mut clusters: Vec<Cluster> = Vec::new();
+    let mut globals: Vec<(String, Vec<Field>)> = Vec::new();
     let mut cur: Option<Cluster> = None;
     // (kind, name/code, fields) for the struct/event block being collected
     enum Block { Skip, Struct(String), Event(u64, String) }
@@ -82,12 +84,11 @@ fn parse(src: &str) -> Vec<Cluster> {
                 depth_in_block -= 1;
                 if depth_in_block <= 0 {
                     let (kind, fields) = block.take().unwrap();
-                    if let Some(c) = cur.as_mut() {
-                        match kind {
-                            Block::Struct(name) => c.structs.push((name, fields)),
-                            Block::Event(code, name) => c.events.push((code, name, fields)),
-                            Block::Skip => {}
-                        }
+                    match (kind, cur.as_mut()) {
+                        (Block::Struct(name), Some(c)) => c.structs.push((name, fields)),
+                        (Block::Struct(name), None) => globals.push((name, fields)),
+                        (Block::Event(code, name), Some(c)) => c.events.push((code, name, fields)),
+                        (Block::Event(..), None) | (Block::Skip, _) => {}
                     }
                     continue;
                 }
@@ -113,18 +114,20 @@ fn parse(src: &str) -> Vec<Cluster> {
                 continue;
             }
         }
+        // Before the "inside a cluster" check: the IDL opens with global structs
+        // that any cluster may use.
+        if let Some(pos) = words.iter().position(|w| *w == "struct") {
+            // "request struct X {" | "response struct X = 8 {" | "struct X {" | "fabric_scoped struct X {"
+            let name = words.get(pos + 1).unwrap_or(&"").trim_end_matches('{').to_string();
+            if line.ends_with('{') { block = Some((Block::Struct(name), Vec::new())); depth_in_block = 1; }
+            continue;
+        }
         let Some(c) = cur.as_mut() else { continue };
 
         if line == "}" { clusters.push(cur.take().unwrap()); continue; }
 
         if words.contains(&"enum") || words.contains(&"bitmap") {
             if line.ends_with('{') { block = Some((Block::Skip, Vec::new())); depth_in_block = 1; }
-            continue;
-        }
-        if let Some(pos) = words.iter().position(|w| *w == "struct") {
-            // "request struct X {" | "response struct X = 8 {" | "struct X {" | "fabric_scoped struct X {"
-            let name = words.get(pos + 1).unwrap_or(&"").trim_end_matches('{').to_string();
-            if line.ends_with('{') { block = Some((Block::Struct(name), Vec::new())); depth_in_block = 1; }
             continue;
         }
         if words.iter().any(|w| *w == "event") {
@@ -134,7 +137,7 @@ fn parse(src: &str) -> Vec<Cluster> {
             // "Name = N {" part, so strip by literal split rather than fixed
             // word offsets.
             if line.ends_with('{') {
-                let rest = line.split("event").nth(1).unwrap_or("");
+                let rest = line.split_once("event").map_or("", |(_, rest)| rest);
                 let rest = strip_access(rest);
                 let rest = rest.trim().trim_end_matches('{').trim();
                 if let Some((name_part, code_part)) = rest.rsplit_once('=') {
@@ -149,7 +152,8 @@ fn parse(src: &str) -> Vec<Cluster> {
         }
         if words.contains(&"attribute") {
             // strip everything up to and including "attribute" and any "access(...)"
-            let rest = line.split("attribute").nth(1).unwrap_or("");
+            // split_once, not split: "attributeList" contains the keyword too.
+            let rest = line.split_once("attribute").map_or("", |(_, rest)| rest);
             let rest = strip_access(rest);
             if let Some(f) = parse_field(&rest) { c.attrs.push((f.code, f.name, f.ty, f.is_list)); }
             continue;
@@ -157,7 +161,7 @@ fn parse(src: &str) -> Vec<Cluster> {
         if let Some(pos) = words.iter().position(|w| *w == "command") {
             // "[timed|fabric]* command [access(...)] Name(Input?): Output = N;"
             let is_timed = words[..pos].contains(&"timed");
-            let rest = line.split("command").nth(1).unwrap_or("");
+            let rest = line.split_once("command").map_or("", |(_, rest)| rest);
             let rest = strip_access(rest);
             if let Some(cap) = parse_command(&rest) {
                 let (name, input, output, code) = cap;
@@ -170,7 +174,7 @@ fn parse(src: &str) -> Vec<Cluster> {
     clusters.retain(|c| c.code != u64::MAX);
     clusters.sort_by_key(|c| c.code);
     clusters.dedup_by_key(|c| c.code);
-    clusters
+    (clusters, globals)
 }
 
 /// remove an "access(...)" group anywhere in the fragment
@@ -202,7 +206,7 @@ fn parse_command(s: &str) -> Option<(String, Option<String>, Option<String>, u64
     Some((name, input, output, code))
 }
 
-fn render(clusters: &[Cluster]) -> String {
+fn render(clusters: &[Cluster], globals: &[(String, Vec<Field>)]) -> String {
     let mut o = String::new();
     let esc = |s: &str| s.replace('"', "\\\"");
     let fields = |o: &mut String, fs: &[Field]| {
@@ -210,6 +214,16 @@ fn render(clusters: &[Cluster]) -> String {
             writeln!(o, "        Field {{ code: {code}, name: \"{}\", ty: \"{}\", is_list: {is_list}, optional: {optional}, nullable: {nullable} }},", esc(name), esc(ty)).unwrap();
         }
     };
+    let structs = |o: &mut String, ss: &[(String, Vec<Field>)]| {
+        for (name, fs) in ss {
+            writeln!(o, "    Struct {{ name: \"{}\", fields: &[", esc(name)).unwrap();
+            fields(o, fs);
+            writeln!(o, "    ] }},").unwrap();
+        }
+    };
+    writeln!(o, "static GLOBAL_STRUCTS: &[Struct] = &[").unwrap();
+    structs(&mut o, globals);
+    writeln!(o, "];").unwrap();
     writeln!(o, "static CLUSTERS: &[Cluster] = &[").unwrap();
     for c in clusters {
         writeln!(o, "Cluster {{ code: {}, name: \"{}\", attributes: &[", c.code, esc(&c.name)).unwrap();
@@ -223,11 +237,7 @@ fn render(clusters: &[Cluster]) -> String {
             writeln!(o, "    Cmd {{ code: {code}, name: \"{}\", input: {i}, output: {out}, is_timed: {timed} }},", esc(name)).unwrap();
         }
         writeln!(o, "], structs: &[").unwrap();
-        for (name, fs) in &c.structs {
-            writeln!(o, "    Struct {{ name: \"{}\", fields: &[", esc(name)).unwrap();
-            fields(&mut o, fs);
-            writeln!(o, "    ] }},").unwrap();
-        }
+        structs(&mut o, &c.structs);
         writeln!(o, "], events: &[").unwrap();
         for (code, name, fs) in &c.events {
             writeln!(o, "    Event {{ code: {code}, name: \"{}\", fields: &[", esc(name)).unwrap();
