@@ -122,7 +122,7 @@ impl<'a> NocGenerator<'a> {
 /// For tests and fixtures: it reproduces the roots rs-matter's `RcacGenerator`
 /// does not make — matter.js' `FabricId`-less one, and one with a serial number
 /// that is not a canonical DER integer. This server's own roots come from
-/// `identity::generate_usable_rcac`.
+/// `identity::generate_rcac`.
 pub(crate) fn generate_rcac<C: Crypto>(
     crypto: &C,
     serial: &[u8],

@@ -157,20 +157,16 @@ spec-legal and explicitly supported upstream (`NocGenerator`'s "RCAC-direct
 mode"), and it keeps the stored identity smaller.
 
 Spike finding 1 recorded this as "with an ICAC, matter.js rejects `AddNOC`
-outright", and that framing was wrong twice over. The real cause is rs-matter
+outright", and that framing was wrong twice over. The real cause was rs-matter
 emitting a certificate's random serial number verbatim as a DER INTEGER: half of
-all generated certificates get a *negative* serial, which any peer that
+all generated certificates got a *negative* serial, which any peer that
 re-encodes the TLV to DER — matter.js does — hashes differently and rejects with
-"Signature verification failed". `RcacGenerator` and `IcacGenerator` have the
-**same** bug, so an ICAC chain is not impossible, it would just need the same
-redraw applied to the ICAC as well. The server redraws the RCAC until its serial
-is DER-canonical, which removes the exposure for RCAC-direct; dropping the ICAC
-means there is only one certificate to redraw. That is the v1 simplification —
-one fewer thing to get right, not a closed door. See the amendment on spike
-finding 1 and `crates/stack/src/identity.rs`.
+"Signature verification failed". rs-matter fixed that in 0.4.0, for the RCAC and
+the ICAC alike, so an ICAC chain is not a closed door; RCAC-direct is just one
+fewer thing to get right. See the amendment on spike finding 1.
 
-The redraw only protects fabrics minted after it existed. A `server.json` written
-earlier has a 50% chance of holding a non-canonical RCAC, and it is never reminted
+A `server.json` from before this server worked around that bug has a 50% chance of
+holding a non-canonical RCAC, and it is never reminted
 (that would discard the CA key every commissioned node trusts), so startup logs a
 warning naming the symptom instead. If you see it, the only fix is to delete
 `server.json` and re-commission every node — a deliberate, destructive operator

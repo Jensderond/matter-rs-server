@@ -214,7 +214,7 @@ pub fn rcac_serial_is_der_canonical(rcac_tlv: &[u8]) -> Result<bool, StackError>
 /// reads out of a matter.js store — `(ca_private_key, rcac_tlv)`.
 pub fn generate_ca(fabric_id: u64) -> Result<(Vec<u8>, Vec<u8>), StackError> {
     let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
-    let (ca_key, rcac) = crate::identity::generate_usable_rcac(&crypto, fabric_id)
+    let (ca_key, rcac) = crate::identity::generate_rcac(&crypto, fabric_id)
         .map_err(|e| sdk_err("generating a CA", e))?;
     Ok((ca_key.access().to_vec(), rcac))
 }
@@ -412,7 +412,7 @@ mod tests {
     #[test]
     fn serial_canonicality_passthrough_works_on_generated_cas() {
         let (_, rcac) = generate_ca(1).unwrap();
-        // generate_ca redraws until canonical, so this must be true.
+        // rs-matter generates canonical serials, so this must be true.
         assert!(rcac_serial_is_der_canonical(&rcac).unwrap());
         assert!(rcac_serial_is_der_canonical(b"not a cert").is_err());
     }

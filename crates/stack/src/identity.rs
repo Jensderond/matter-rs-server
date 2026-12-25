@@ -34,16 +34,6 @@ pub const CONTROLLER_NODE_ID: u64 = 112233;
 /// label is capped at 32 *chars* (Node-compatible, deliberately).
 pub(crate) const FABRIC_LABEL_MAX_BYTES: usize = 32;
 
-/// How many RCACs to draw before giving up on finding one a strict peer will
-/// accept. See [`serial_is_der_canonical`] for why a draw can be unusable;
-/// `RcacGenerator` picks the serial number from 8 random bytes, so just under
-/// half of all draws are usable. Each attempt costs one P-256 keygen plus one
-/// signature and this runs exactly once in the lifetime of an installation, so the
-/// count is set by how bad the failure is rather than by cost: exhausting it means
-/// refusing to boot at all, with "refusing to persist a fabric" as the only
-/// symptom. 32 leaves a ~1-in-4-billion residual for a few extra milliseconds.
-const RCAC_DRAW_ATTEMPTS: usize = 32;
-
 /// Load-or-generate the controller identity and install it as a fabric on the
 /// Matter instance. Returns the identity — freshly written to `server.json` on
 /// first run, otherwise the stored one — and the local fabric index.
@@ -216,7 +206,7 @@ pub(crate) fn truncate_to_bytes(s: &str, max_bytes: usize) -> &str {
 /// Mint a fresh CA chain and controller NOC. The generated blobs are all the
 /// caller needs to reproduce this fabric on a later start.
 fn generate<C: Crypto>(crypto: &C, fabric_id: u64, vendor_id: u16) -> Result<ServerIdentity, Error> {
-    let (rcac_priv, rcac) = generate_usable_rcac(crypto, fabric_id)?;
+    let (rcac_priv, rcac) = generate_rcac(crypto, fabric_id)?;
     finish_identity(crypto, fabric_id, vendor_id, rcac_priv, &rcac)
 }
 
@@ -224,9 +214,8 @@ fn generate<C: Crypto>(crypto: &C, fabric_id: u64, vendor_id: u16) -> Result<Ser
 /// fresh IPK, packed into the blobs a later start needs to reproduce this fabric.
 ///
 /// Split out of [`generate`] only so a test can build an identity over a
-/// deliberately non-canonical RCAC — that is the one shape
-/// [`generate_usable_rcac`] exists to make unreachable, and the only way to have a
-/// *self-consistent* pre-fix `server.json` to boot from.
+/// deliberately non-canonical RCAC, which [`generate_rcac`] never makes — the only
+/// way to have a *self-consistent* pre-fix `server.json` to boot from.
 fn finish_identity<C: Crypto>(
     crypto: &C,
     fabric_id: u64,
@@ -264,72 +253,34 @@ fn finish_identity<C: Crypto>(
     })
 }
 
-/// Draw RCACs until one lands with a serial number a strict DER peer will
-/// accept, returning `(private key, TLV bytes)`.
+/// A fresh RCAC carrying `fabric_id`, as `(private key, TLV bytes)`.
 ///
-/// **Why this loop exists.** `RcacGenerator` fills the serial number with 8
-/// random bytes and rs-matter's ASN.1 writer emits them verbatim as the X.509
-/// `serialNumber` INTEGER (`rs-matter-ref/rs-matter/src/cert/asn1_writer.rs:183`
-/// — `integer()` is `write_str(0x02, i)`, with no sign handling). A serial whose
-/// top bit is set therefore encodes as a *negative* DER integer. rs-matter signs
-/// its own conversion, so it verifies its own certs happily; a peer that
-/// re-encodes the Matter TLV to DER itself inserts the `0x00` sign pad DER
-/// requires, hashes a different TBS certificate, and rejects the RCAC. matter.js
-/// does exactly that in `Rcac.verify` and answers `AddTrustedRootCertificate`
-/// with status 0x85 and "Signature verification failed", after which `AddNOC`
-/// fails "Root certificate not found" — observed on ~half of all fresh
-/// identities before this loop existed.
-///
-/// This is spike finding 1's real cause, and it is upstream's bug, not ours:
-/// `NocGenerator::encode_serial_asn1` (`onboard/noc.rs:237`) pads correctly, so
-/// NOCs were never affected, and the finding's "rs-matter's ICAC encoding" theory
-/// was really the same unpadded-serial coin flip in `IcacGenerator`. Fixed
-/// upstream since 0.4.0 (#549), so the first draw is always usable now and the
-/// loop is only a guard. Before that, redrawing was
-/// the smallest fix available to a downstream caller: `RcacGenerator` does not
-/// take a serial, and reaching past it to `CertGenerator` would mean owning the
-/// whole RCAC subject/issuer/extension layout here.
-pub(crate) fn generate_usable_rcac<C: Crypto>(
+/// Its serial number is a canonical DER integer, which rs-matter guarantees
+/// since 0.4.0 (#549); see [`warn_if_rcac_is_not_der_canonical`] for what the
+/// ones before that did.
+pub(crate) fn generate_rcac<C: Crypto>(
     crypto: &C,
     fabric_id: u64,
 ) -> Result<(CanonPkcSecretKey, Vec<u8>), Error> {
-    // Kept so a *persistent* failure (a broken RNG, say) surfaces as its own
-    // error rather than as "ran out of attempts".
-    let mut last_err: Option<Error> = None;
-
-    for draw in 1..=RCAC_DRAW_ATTEMPTS {
-        let mut rcac_buf = [0u8; MAX_CERT_TLV_AND_ASN1_LEN];
-        let mut rcac_gen = RcacGenerator::new(&mut rcac_buf);
-        // rs-matter's own `validate_serial_number` rejects the redundant-leading-
-        // zero draws (`cert/gen.rs:380`), so an error here is usually just another
-        // unlucky serial — retry rather than fail the whole bootstrap on it.
-        let (rcac_priv, rcac) = match rcac_gen.generate(crypto, fabric_id, VALID_FOREVER) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::debug!("RCAC draw {draw} was rejected by rs-matter: Error::{e}");
-                last_err = Some(e);
-                continue;
-            }
-        };
-        if serial_is_der_canonical(rcac)? {
-            return Ok((rcac_priv, rcac.to_vec()));
-        }
-        tracing::debug!("RCAC draw {draw} has a serial number strict DER peers would reject");
-    }
-
-    tracing::error!(
-        "no usable RCAC serial number in {RCAC_DRAW_ATTEMPTS} draws — refusing to persist a \
-         fabric that strict peers such as matter.js would reject"
-    );
-    Err(last_err.unwrap_or_else(|| ErrorCode::InvalidData.into()))
+    let mut buf = [0u8; MAX_CERT_TLV_AND_ASN1_LEN];
+    let mut gen = RcacGenerator::new(&mut buf);
+    let (rcac_priv, rcac) = gen.generate(crypto, fabric_id, VALID_FOREVER)?;
+    Ok((rcac_priv, rcac.to_vec()))
 }
 
 /// Warn if a *stored* RCAC carries a serial number strict peers will reject.
 ///
-/// [`generate_usable_rcac`] only protects fabrics minted after that loop existed.
-/// A `server.json` written before it has a 50% chance of holding a non-canonical
-/// RCAC, and `create_identity` deliberately refuses to overwrite an existing one —
-/// so such an install keeps failing every matter.js commissioning with
+/// rs-matter before 0.4.0 filled the serial number with 8 random bytes and wrote
+/// them verbatim as the X.509 `serialNumber` INTEGER, so with the top bit set it
+/// read as a *negative* one. rs-matter verifies such a cert happily; a peer that
+/// re-encodes the Matter TLV to DER itself inserts the `0x00` sign pad DER
+/// requires, hashes a different TBS certificate, and rejects the RCAC. matter.js
+/// does exactly that in `Rcac.verify` (spike finding 1's real cause).
+///
+/// This server never kept such a root since it redrew them, but a `server.json`
+/// written before that has a 50% chance of holding one, a migrated matter.js one
+/// may too, and `create_identity` deliberately refuses to overwrite an existing
+/// one — so such an install keeps failing every matter.js commissioning with
 /// `AddTrustedRootCertificate` → "Signature verification failed" forever, with
 /// nothing anywhere connecting the two. This line is that connection.
 ///
@@ -348,8 +299,8 @@ fn warn_if_rcac_is_not_der_canonical(rcac_tlv: &[u8]) {
             "the stored RCAC's serial number is not a canonical DER integer, so strict peers \
              (matter.js, and so Home Assistant's own test devices) will reject \
              AddTrustedRootCertificate with \"Signature verification failed\" and every \
-             commissioning attempt against them will fail. This fabric was generated before the \
-             serial-number redraw fix. Commissioning against permissive peers is unaffected. \
+             commissioning attempt against them will fail. This fabric was generated before that \
+             was fixed. Commissioning against permissive peers is unaffected. \
              Recovering means deleting server.json and re-commissioning every node — nothing is \
              done automatically, because that discards the CA key this fabric's nodes trust."
         );
@@ -638,16 +589,16 @@ mod tests {
         assert_eq!(storage.load_identity().unwrap().unwrap().fabric_id, 999);
     }
 
-    /// Task 19's live-device finding, pinned: rs-matter emits the RCAC's random
-    /// serial number verbatim as a DER INTEGER, so roughly half of all draws are
-    /// negative integers that matter.js rejects with "Signature verification
-    /// failed" on `AddTrustedRootCertificate`. Without the redraw loop this fails
-    /// with probability `1 - 2^-32` — i.e. always, in practice.
+    /// Task 19's live-device finding, pinned: rs-matter emitted the RCAC's random
+    /// serial number verbatim as a DER INTEGER, so roughly half of all roots had
+    /// negative ones that matter.js rejects with "Signature verification
+    /// failed" on `AddTrustedRootCertificate`. Fixed upstream since; should that
+    /// regress, this fails with probability `1 - 2^-32` — i.e. always, in practice.
     #[test]
     fn every_generated_rcac_serial_survives_a_strict_der_encoder() {
         let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
         for _ in 0..32 {
-            let (_, rcac) = generate_usable_rcac(&crypto, 1).expect("a usable RCAC");
+            let (_, rcac) = generate_rcac(&crypto, 1).unwrap();
             assert!(
                 serial_is_der_canonical(&rcac).unwrap(),
                 "generated RCAC serial is not DER-canonical: {rcac:02x?}"
@@ -656,7 +607,7 @@ mod tests {
     }
 
     /// A genuinely non-canonical RCAC — self-consistent and signed, exactly the
-    /// `server.json` an install written before the redraw loop holds. Returns
+    /// `server.json` an install from before the fix holds. Returns
     /// `(identity, serial)`. The serial is spelled out because rs-matter's
     /// `RcacGenerator` no longer draws such ones.
     fn mint_pre_fix_identity<C: Crypto>(crypto: &C) -> (ServerIdentity, Vec<u8>) {
@@ -668,7 +619,7 @@ mod tests {
         (id, serial)
     }
 
-    /// An install whose `server.json` predates the redraw loop must still boot —
+    /// An install whose `server.json` predates the fix must still boot —
     /// the RCAC is cryptographically fine, it is only *interop* that suffers, and
     /// refusing to start would strand every node already commissioned onto it.
     /// The warning is the whole remedy, so the classification behind it is
@@ -703,7 +654,7 @@ mod tests {
     #[test]
     fn the_stored_rcac_warning_is_silent_for_canonical_and_unreadable_certs() {
         let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
-        let (_, good) = generate_usable_rcac(&crypto, 1).unwrap();
+        let (_, good) = generate_rcac(&crypto, 1).unwrap();
         let (bad, _) = mint_pre_fix_identity(&crypto);
 
         assert!(matches!(serial_is_der_canonical(&good), Ok(true)));          // silent
