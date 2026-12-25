@@ -70,14 +70,11 @@ fn check_ipk_choice(identity: &ServerIdentity, source: &SourceFabric) -> CheckOu
         Ok(derived) if derived == source.operational_ipk => {
             outcome("ipk-choice", true, "derived operational IPK matches the source's".to_string())
         }
-        Ok(derived) => outcome(
+        // Both sides are key material: say that they differ, never what they are.
+        Ok(_) => outcome(
             "ipk-choice",
             false,
-            format!(
-                "derived operational IPK {} != source's operational_ipk {}",
-                hex::encode(&derived),
-                hex::encode(&source.operational_ipk)
-            ),
+            "derived operational IPK does not match the source's".to_string(),
         ),
         Err(e) => outcome("ipk-choice", false, format!("{:?}: {}", e.kind, e.message)),
     }
@@ -261,7 +258,13 @@ mod tests {
             rcac_tlv: rcac,
         };
         let outcomes = run_all(&wrong, &source, &ConfigData::default(), &[]);
-        assert!(!outcomes.iter().find(|c| c.name == "ipk-choice").unwrap().passed);
+        let c = outcomes.iter().find(|c| c.name == "ipk-choice").unwrap();
+        assert!(!c.passed);
+        // The report gets pasted into bug reports: neither side may appear.
+        let derived = derive_operational_ipk(&wrong.ipk, wrong.compressed_fabric_id).unwrap();
+        for key in [&derived, &source.operational_ipk] {
+            assert!(!c.detail.contains(&hex::encode(key)), "IPK leaked: {}", c.detail);
+        }
     }
 
     #[test]

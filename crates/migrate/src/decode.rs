@@ -60,7 +60,10 @@ fn parse_tagged_inner(s: &str) -> Result<Tagged, DecodeError> {
             .ok_or_else(|| DecodeError::Malformed(format!("{tag} without a string __value__")))?;
         let n: u64 = payload
             .parse()
-            .map_err(|e| DecodeError::Malformed(format!("{tag} {payload:?}: {e}")))?;
+            .map_err(|e| {
+                let len = payload.chars().count();
+                DecodeError::Malformed(format!("{tag} payload of {len} characters: {e}"))
+            })?;
         return Ok(Tagged::U64(n));
     }
     if NUMBER_TAGS.contains(&tag) {
@@ -73,8 +76,11 @@ fn parse_tagged_inner(s: &str) -> Result<Tagged, DecodeError> {
         let payload = value
             .and_then(Value::as_str)
             .ok_or_else(|| DecodeError::Malformed("Uint8Array without a string __value__".into()))?;
-        let bytes = hex::decode(payload)
-            .map_err(|e| DecodeError::Malformed(format!("Uint8Array hex: {e}")))?;
+        // Not `hex`'s own message: it quotes the offending character.
+        let bytes = hex::decode(payload).map_err(|_| {
+            let len = payload.chars().count();
+            DecodeError::Malformed(format!("Uint8Array payload of {len} characters is not valid hex"))
+        })?;
         return Ok(Tagged::Bytes(bytes));
     }
     if tag == "Map" {
@@ -105,17 +111,19 @@ fn entries_from_array(v: &Value) -> Result<Tagged, DecodeError> {
 }
 
 fn wrong_type(expected: &'static str, v: &Value) -> DecodeError {
-    DecodeError::WrongType { expected, got: short_debug(v) }
+    DecodeError::WrongType { expected, got: shape(v) }
 }
 
-/// A bounded rendering for error messages (values can be huge blobs).
-fn short_debug(v: &Value) -> String {
-    let s = v.to_string();
-    if s.chars().count() > 80 {
-        let head: String = s.chars().take(80).collect();
-        format!("{head}…")
-    } else {
-        s
+/// A value's JSON type and length, for error messages. Never its content: any
+/// value here may be key material, and errors end up in bug reports.
+fn shape(v: &Value) -> String {
+    match v {
+        Value::Null => "null".to_string(),
+        Value::Bool(_) => "a boolean".to_string(),
+        Value::Number(_) => "a number".to_string(),
+        Value::String(s) => format!("a string of {} characters", s.chars().count()),
+        Value::Array(a) => format!("an array of {} elements", a.len()),
+        Value::Object(o) => format!("an object with {} fields", o.len()),
     }
 }
 

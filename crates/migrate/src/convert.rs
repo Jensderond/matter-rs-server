@@ -475,6 +475,28 @@ mod tests {
         }
     }
 
+    /// The error is what a user pastes into a bug report.
+    #[test]
+    fn a_wrongly_encoded_private_key_never_appears_in_the_error() {
+        let secret = "5ec7".repeat(16);
+        let tagged = |tag: &str, payload: &str| {
+            Value::String(format!("{{\"__object__\":\"{tag}\",\"__value__\":\"{payload}\"}}"))
+        };
+        for value in [
+            json!(secret),                             // untagged hex
+            json!({ "d": secret }),                    // wrapped in an object
+            tagged("BigInt", &secret),                 // wrong tag, unparseable
+            tagged("Uint8Array", &format!("{secret}z")), // not valid hex
+        ] {
+            let mut data = store_with_fabric();
+            data.get_mut("certificates").unwrap()["rootKeyPair"]["privateKey"] = value;
+            let err = read_source_fabric(&JsDb::from_data(data)).unwrap_err();
+            let printed = format!("{err} {err:?}");
+            assert!(printed.contains("certificates.rootKeyPair.privateKey"), "{printed}");
+            assert!(!printed.contains("5ec7"), "key leaked: {printed}");
+        }
+    }
+
     fn commissioned(node_id: u64, addr_ip: Option<&str>, discovered_ms: Option<u64>) -> (Value, Value) {
         let mut v = json!({"deviceData": {}});
         if let Some(ms) = discovered_ms {

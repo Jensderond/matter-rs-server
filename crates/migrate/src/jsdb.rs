@@ -18,9 +18,18 @@ use serde_json::Value;
 type Data = BTreeMap<String, serde_json::Map<String, Value>>;
 
 /// A replayed matter.js WAL KV namespace: context name -> field map.
-#[derive(Debug)]
 pub struct JsDb {
     data: Data,
+}
+
+/// Hand-written, NOT derived: the store holds the CA private key and the IPKs,
+/// so only the number of contexts is shown.
+impl std::fmt::Debug for JsDb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsDb")
+            .field("contexts", &self.data.len())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -216,7 +225,14 @@ fn load_snapshot(
 
     let snapshot: SnapshotFile = serde_json::from_str(&text).map_err(|e| JsdbError::BadSnapshot {
         path: path.to_path_buf(),
-        reason: e.to_string(),
+        // Not `e.to_string()`: serde quotes a mistyped string value, which here
+        // may be key material.
+        reason: format!(
+            "{:?} error at line {} column {}",
+            e.classify(),
+            e.line(),
+            e.column()
+        ),
     })?;
 
     Ok((snapshot.data, Some(snapshot.commit_id)))
@@ -613,6 +629,26 @@ mod tests {
         write_snapshot(d2.path(), 0, 0, json!({"only": {"snap": 1}}));
         let db2 = JsDb::open_namespace(d2.path()).unwrap();
         assert_eq!(db2.field("only", "snap"), Some(&json!(1)));
+    }
+
+    #[test]
+    fn neither_debug_nor_a_bad_snapshot_error_prints_values() {
+        let secret = "ab".repeat(32);
+        let mut data = Data::new();
+        data.insert(
+            "certificates".to_string(),
+            json!({ "k": secret }).as_object().unwrap().clone(),
+        );
+        let printed = format!("{:?}", JsDb::from_data(data));
+        assert!(!printed.contains(&secret), "{printed}");
+
+        // A context that is a string instead of an object.
+        let d = tempfile::tempdir().unwrap();
+        write_driver(d.path());
+        write_snapshot(d.path(), 0, 0, json!({ "certificates": secret }));
+        let err = JsDb::open_namespace(d.path()).unwrap_err();
+        assert!(matches!(err, JsdbError::BadSnapshot { .. }), "{err}");
+        assert!(!err.to_string().contains(&secret), "{err}");
     }
 
     #[test]
