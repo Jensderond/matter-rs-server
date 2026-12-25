@@ -277,8 +277,17 @@ pub fn write_json<W: TLVWrite>(w: &mut W, tag: &TLVTag, v: &Value, hint: Option<
 pub fn write_json_named<W: TLVWrite>(w: &mut W, tag: &TLVTag, obj: &Map<String, Value>,
                                      fields: &[Field], cluster: &'static Cluster) -> Result<(), Error> {
     emit_struct(w, tag, obj, |key, v| {
-        // Unknown key -> Err, which Task 15 reports as InvalidArguments.
-        let f = fields.iter().find(|f| f.name.eq_ignore_ascii_case(key)).ok_or_else(invalid)?;
+        let Some(f) = fields.iter().find(|f| f.name.eq_ignore_ascii_case(key)) else {
+            // HA's client sends members our IDL revision doesn't have, set to null
+            // (`"ignored": null` on GoToLiftPercentage). A null asks for nothing, so
+            // it isn't worth failing the command over; a value would be lost.
+            if v.is_null() {
+                tracing::debug!("ignoring null for unknown field {key:?}");
+                return Ok(None);
+            }
+            // Unknown key -> Err, which Task 15 reports as InvalidArguments.
+            return Err(invalid());
+        };
         if omits_null(f, v)? {
             return Ok(None);
         }
@@ -734,6 +743,16 @@ mod tests {
         let mut wb = rs_matter::utils::storage::WriteBuf::new(&mut buf);
         assert!(write_json_named(&mut wb, &TLVTag::Anonymous,
                                  payload.as_object().unwrap(), input.fields, cluster).is_err());
+    }
+
+    #[test]
+    fn write_named_unknown_null_field_is_ignored() {
+        let bytes = write_named(258, "GoToLiftPercentageRequest",
+                                json!({"liftPercent100thsValue": 5000, "ignored": null})).unwrap();
+        assert_eq!(tlv_to_json(&TLVElement::new(&bytes)).unwrap(), json!({"0": 5000}));
+        // Only the null is harmless: a value would be dropped silently.
+        assert!(write_named(258, "GoToLiftPercentageRequest",
+                            json!({"liftPercent100thsValue": 5000, "ignored": 1})).is_err());
     }
 
     #[test]
