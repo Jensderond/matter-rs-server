@@ -133,9 +133,17 @@ pub(crate) enum StackRequest {
     },
 }
 
-/// Concurrent exchange handlers the IM responder runs, as in
-/// `rs-matter-ref/rs-matter/tests/im/subscription_reboot.rs:297`.
-const RESPONDER_HANDLERS: usize = 4;
+/// Concurrent exchange handlers the IM responder runs.
+///
+/// Every device's subscription report takes one, and rs-matter has a single RX
+/// slot: a report that finds them all busy blocks that slot, and with it the acks
+/// of everything else, until one is free (project-chip/rs-matter#721). Hence far
+/// more than rs-matter's own 4; one costs about 2 KB, plus its [`ImBuffers`].
+const RESPONDER_HANDLERS: usize = 16;
+
+/// The buffers the handlers work in: two for each and one more, the ratio of
+/// rs-matter's own default. 1583 bytes apiece.
+type ImBuffers = MatterBuffers<{ 2 * RESPONDER_HANDLERS + 1 }>;
 
 /// Minimum gap between two CASE-resumption flushes. Coalesces a commissioning
 /// wave into one write; 500 ms is what rs-matter itself used before the interval
@@ -155,7 +163,7 @@ pub(crate) const SECOND_STACK_MESSAGE: &str =
 // futures are spawned on a local executor whose tasks are not scoped to any
 // enclosing stack frame.
 static MATTER: StaticCell<Matter<'static>> = StaticCell::new();
-static IM_BUFFERS: StaticCell<MatterBuffers> = StaticCell::new();
+static IM_BUFFERS: StaticCell<ImBuffers> = StaticCell::new();
 static IM_STATE: StaticCell<InteractionModelState> = StaticCell::new();
 
 /// All-or-nothing gate over the three cells above.
@@ -175,7 +183,7 @@ static STACK_CLAIMED: AtomicBool = AtomicBool::new(false);
 #[allow(clippy::type_complexity)]
 fn claim_statics() -> Option<(
     &'static Matter<'static>,
-    &'static MatterBuffers,
+    &'static ImBuffers,
     &'static InteractionModelState,
 )> {
     if STACK_CLAIMED.swap(true, Ordering::SeqCst) {
@@ -197,7 +205,7 @@ fn claim_statics() -> Option<(
         // Local port 0: kernel-picked, matching the ephemeral socket below.
         0,
     ));
-    let buffers = IM_BUFFERS.try_uninit()?.init_with(MatterBuffers::init());
+    let buffers = IM_BUFFERS.try_uninit()?.init_with(ImBuffers::init());
     let im_state = IM_STATE.try_init(InteractionModelState::new())?;
 
     Some((matter, buffers, im_state))
