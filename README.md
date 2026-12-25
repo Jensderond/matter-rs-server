@@ -8,8 +8,8 @@ integration uses.
 (see below), all 31 WS commands are implemented, and
 commissioning / control / subscriptions / restart persistence are verified end
 to end against a virtual matter.js device and real Wi-Fi and Thread hardware.
-An existing matterjs-server installation can be migrated in place — same
-fabric, no re-commissioning (see the next section). Idle RSS is a few MB where
+Most existing matterjs-server installations can be migrated — same fabric, no
+re-commissioning (see the next section for the exceptions). Idle RSS is a few MB where
 the Node server uses hundreds. See `docs/superpowers/specs/` for the design,
 `spike/SPIKE-RESULTS.md` for the rs-matter validation, and
 `scripts/e2e-virtual-device.md` for the acceptance runbook.
@@ -17,13 +17,32 @@ the Node server uses hundreds. See `docs/superpowers/specs/` for the design,
 ## Drop-in replacement for matterjs-server
 
 matter-rs-server speaks the python-matter-server WS API (schema 13) on the
-same default port and accepts matterjs-server's CLI flags, so Home
-Assistant's Matter integration and an existing systemd unit both work
-unchanged: point the integration at `ws://<host>:5580/ws` as before.
+same default port, so Home Assistant's Matter integration works unchanged:
+point it at `ws://<host>:5580/ws` as before. It also accepts matterjs-server's
+common CLI flags, but not all of them: check an existing systemd unit against
+[Run](#run) before reusing it.
 
-### 1. Build
+### 1. Install the prebuilt binaries
+
+Each [release](https://github.com/Jensderond/matter-rs-server/releases) has static
+binaries for 64-bit Linux, x86-64 and ARM, without runtime dependencies. As root:
+
+    NAME=matter-rs-server-v0.1.0-$(uname -m)-unknown-linux-musl
+    URL=https://github.com/Jensderond/matter-rs-server/releases/download/v0.1.0
+    curl -fLO "$URL/$NAME.tar.gz"
+    curl -fLO "$URL/SHA256SUMS"
+    sha256sum --check --ignore-missing SHA256SUMS    # must print "OK"
+    tar -xzf "$NAME.tar.gz"
+    install -m 755 "$NAME/matter-rs-server" "$NAME/matter-rs-migrate" /usr/local/bin/
+
+Then create the service user and the unit file from the
+[deployment notes](#deployment-notes). The
+[release notes](docs/release-notes/v0.1.0.md) walk through the whole installation.
+
+### Or build from source
 
     cargo build --release -p matter-rs-server -p matter-rs-migrate
+    install -m 755 target/release/matter-rs-server target/release/matter-rs-migrate /usr/local/bin/
 
 Building on one machine for another (e.g. a Mac building for a Debian LXC)?
 A static musl build runs on any x86-64 Linux with no runtime dependencies:
@@ -39,28 +58,41 @@ x86_64-unknown-linux-musl`.)
 under `--storage-path`, and you commission (or re-commission) devices through
 HA as usual.
 
-**Migration** carries the matter.js fabric over so every commissioned device
-keeps working — no factory resets, no re-commissioning. The tool reads the
-matterjs-server store, extracts the CA key, fabric identity and every
-commissioned node, and writes a matter-rs-server store serving the same
-fabric. The source store is never modified.
+**Migration** carries the matter.js fabric over, so commissioned devices keep
+working without a factory reset or re-commissioning. The tool reads the
+matterjs-server store, extracts the CA key, the fabric identity and the
+commissioned nodes, and writes a matter-rs-server store serving the same
+fabric. The source store is never modified. Start with a dry run, which is the
+default: it runs six offline self-checks and prints the plan.
 
-    # Dry run (default): runs five offline self-checks, prints the plan
     matter-rs-migrate --from /var/lib/matterjs-server --to /var/lib/matter-rs-server
 
-    # Then, with matterjs-server STOPPED:
-    matter-rs-migrate --from /var/lib/matterjs-server --to /var/lib/matter-rs-server --write
+**Compare the listed nodes with your devices, and read the warnings.** The tool
+exits non-zero if a self-check fails; `node-coverage` names nodes in the store that
+would not be carried over. A store without any device passes, with `nodes: NONE`
+and a warning: `--from` is then probably not the store that is in use.
 
-It refuses to overwrite an existing `server.json`, and exits non-zero if any
-self-check fails — fix or report before `--write`.
+It handles stores that matterjs-server created itself and stores it imported from
+the Python server. This version has been tested with virtual devices only, on stores
+from 1.4.0 and 1.6.2, not with 0.x stores or stores with several fabrics. It cannot migrate:
+
+- a fabric first created by matterjs-server 1.1.1 or older, also not after an
+  update: the key identifier of its root certificate is one that our certificates
+  would not match. The tool says so and writes nothing;
+- a Python Matter Server store that matterjs-server never opened.
+
+Wi-Fi and Thread credentials are not migrated; set them again if you need them.
 
 ### 3. Cut over
 
+With the binaries, the service user and the unit file in place:
+
     systemctl disable --now matterjs-server
-    matter-rs-migrate --from ... --to ... --write     # if migrating
-    install -m755 matter-rs-server matter-rs-migrate /usr/local/bin/
-    # unit file: see "Deployment notes" below
+    # only if migrating; matterjs-server must be stopped
+    matter-rs-migrate --from /var/lib/matterjs-server --to /var/lib/matter-rs-server --write
     systemctl enable --now matter-rs-server
+
+`--write` refuses to overwrite an existing `server.json`.
 
 Nodes CASE-connect and re-subscribe within seconds; reload the HA Matter
 integration if it was connected to the old server. **Revert** is symmetric —
@@ -87,10 +119,18 @@ them on `message_id`). Commands for the *same* node do run one at a time, in the
 order sent. When a client disconnects, its running commands finish and its queued
 ones are dropped.
 
-The CLI is matterjs-server's. Flags that are out of scope for v1
+The CLI follows matterjs-server's. Flags that are out of scope for v1
 (`--bluetooth-adapter`, `--ble-proxy`, `--disable-ota`, `--ota-provider-dir`,
 `--disable-dashboard`, `--enable-test-net-dcl`, `--production-mode`) are accepted,
-warned about once at startup and ignored, so an existing unit file still starts.
+warned about once at startup and ignored.
+
+Any other flag stops the server at startup, so remove these from an existing unit
+file: `--dcl-offline`, `--disable-dcl-seed`, `--certificates-dir`,
+`--revocation-sets-dir`, `--enable-time-sync`, `--disable-thread-diagnostics`,
+`--thread-rest-probe-port`, `--custom-cluster-poll-interval`,
+`--disable-auto-subscription`, `--ota-upload-max-in-flight` and
+`--ota-upload-max-size-mb`. `--listen-address` takes IP addresses only, not
+interface names or socket paths.
 
 ### `--allowed-origin`
 
@@ -186,11 +226,34 @@ itself. Both can go once rs-matter accepts such a root.
 
 ## Deployment notes
 
+Create a user for the service:
+
+    useradd --system --user-group --no-create-home --shell /usr/sbin/nologin matter-rs-server
+
+and `/etc/systemd/system/matter-rs-server.service`, with your own interface instead
+of `eth0`. Run `systemctl daemon-reload` afterwards.
+
+    [Unit]
+    Description=Matter server for Home Assistant (matter-rs-server)
+    Documentation=https://github.com/Jensderond/matter-rs-server
+    Wants=network-online.target
+    After=network-online.target
+
     [Service]
-    ExecStart=/usr/local/bin/matter-rs-server \
-      --storage-path /var/lib/matter-rs-server --primary-interface eth0
+    User=matter-rs-server
+    Group=matter-rs-server
+    StateDirectory=matter-rs-server
+    StateDirectoryMode=0700
+    ExecStart=/usr/local/bin/matter-rs-server --storage-path /var/lib/matter-rs-server --primary-interface eth0
     Restart=on-failure
     RestartSec=5
+
+    [Install]
+    WantedBy=multi-user.target
+
+`StateDirectory` creates `/var/lib/matter-rs-server` and gives it to the service
+user, also when `matter-rs-migrate` made it as root. After restoring a backup into
+it as root, run `chown -R matter-rs-server: /var/lib/matter-rs-server`.
 
 `Restart=on-failure` matters: the binary exits non-zero if the Matter stack thread
 dies, and there is no in-process recovery (see the limitations below).
@@ -220,7 +283,8 @@ going unavailable and re-subscribing:
 **Ports.** Being a controller rather than a commissionable device, the Matter
 transport binds an **ephemeral** dual-stack UDP port, not 5540 — nothing to
 port-forward, but a stateful firewall has to let the replies back in (hence the
-conntrack note above). Devices are reached on *their* UDP 5540. Also needed: UDP
+conntrack note above). Devices are reached on the UDP port
+they advertise over mDNS, usually 5540. Also needed: UDP
 5353 inbound for mDNS (bound with `SO_REUSEPORT` so it coexists with
 avahi/mDNSResponder), and TCP 5580 for the WS API. `--listen-address` and `--port`
 narrow the WS bind only; they do not affect the Matter transport.
@@ -252,9 +316,8 @@ narrow the WS bind only; they do not affect the Matter transport.
   `DirKvBlobStore` owns that tree (CASE resumption records, never a fabric); same
   best-effort intent as the spec, different shape on disk.
 - **Out of scope in v1, not deviations:** no BLE commissioning, no OTA provider, no
-  dashboard, no DCL. Device attestation runs with `allow_test_attestation` because
-  rs-matter has no PAA-chain verification path yet, so a device presenting a test
-  DAC is accepted.
+  dashboard, no DCL. Device attestation is not checked at all, because rs-matter has
+  no PAA-chain verification path yet: any device is accepted, genuine or not.
 
 ### Accepted parity gaps vs the Node server
 
