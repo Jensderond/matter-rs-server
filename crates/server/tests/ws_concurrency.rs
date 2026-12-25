@@ -195,25 +195,48 @@ async fn a_panicking_command_is_answered_and_the_connection_survives() {
     assert_eq!(next_json(&mut ws).await["message_id"], "next");
 }
 
-/// A client that goes away mid-commissioning must not abort it, nor whatever it
-/// sent after that. The controller hears about the closed connection both when it
-/// closes and once such a command is done, so nothing the command claimed for the
-/// connection in between stays claimed.
+/// A client that goes away mid-commissioning must not abort it. What was still
+/// queued is dropped: after a reconnect it would run beside the commands of the new
+/// connection, and a stale "off" could overtake a newer "on". The controller hears
+/// about the closed connection when it closes and once the running command is done,
+/// so nothing that command claimed in between stays claimed.
 #[tokio::test(flavor = "multi_thread")]
-async fn commands_outlive_the_connection() {
+async fn only_running_commands_outlive_the_connection() {
     let c = GatedController::new();
     let (mut ws, _s) = connect(c.clone()).await;
     send(&mut ws, "1", "commission_with_code", json!({"tag": "commission", "gate": "g"})).await;
     send(&mut ws, "2", "set_default_fabric_label", json!({"tag": "label"})).await;
-    until("commissioning runs", || c.started().contains(&"commission".into())).await;
-    send(&mut ws, "3", "get_nodes", json!({"tag": "read"})).await; // both are accepted by now
+    // Fifteen more fill the slots, so the last one waits for a slot, not a lane.
+    for node in 1..=15 {
+        send(&mut ws, "n", "device_command", json!({"node_id": node, "tag": "device", "gate": "g"})).await;
+    }
+    send(&mut ws, "18", "device_command", json!({"node_id": 16, "tag": "no slot"})).await;
+    send(&mut ws, "3", "get_nodes", json!({"tag": "read"})).await; // all are accepted by now
     assert_eq!(next_json(&mut ws).await["message_id"], "3");
+    until("the slots are full", || c.started().len() == 17).await;
     drop(ws);
     until("the connection is closed", || *c.closed.lock().unwrap() == 1).await;
 
     c.open("g");
-    until("both commands finish", || c.finished() == ["read", "commission", "label"]).await;
-    until("the late commands are reported", || *c.closed.lock().unwrap() == 3).await;
+    until("the running commands finish", || c.finished().len() == 17).await;
+    until("they are reported", || *c.closed.lock().unwrap() == 17).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let started = c.started();
+    assert!(!started.contains(&"label".into()) && !started.contains(&"no slot".into()), "{started:?}");
+    assert_eq!(*c.closed.lock().unwrap(), 17);
+}
+
+/// A command with nothing to wait for is not "queued", even if the client hangs up
+/// right behind it.
+#[tokio::test]
+async fn a_command_sent_just_before_closing_still_runs() {
+    let c = GatedController::new();
+    let (mut ws, _s) = connect(c.clone()).await;
+    // Unflushed, so that the server gets the command and the close frame together.
+    let frame = json!({"message_id": "1", "command": "device_command", "args": {"node_id": 1, "tag": "last"}});
+    ws.feed(Message::text(frame.to_string())).await.unwrap();
+    ws.close(None).await.unwrap();
+    until("the command finishes", || c.finished() == ["last"]).await;
 }
 
 #[tokio::test]

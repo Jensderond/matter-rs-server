@@ -18,7 +18,9 @@
 //!    task, so one offline node cannot hold up the other commands, the events,
 //!    the pings or the shutdown of a connection (Home Assistant uses exactly
 //!    one). Replies carry their own `message_id` and may come back in any order.
-//!    See [`schedule`] for what is still ordered, and why.
+//!    See [`schedule`] for what is still ordered, and why. When the client
+//!    disconnects, running commands finish and commands still waiting for their
+//!    turn are dropped.
 //! 6. A `true` on the shared shutdown watch (or the sender being dropped)
 //!    sends a `{"event":"server_shutdown","data":null}` frame and closes
 //!    the connection, regardless of listening state.
@@ -262,9 +264,10 @@ impl Commands {
     }
 
     /// Starts `cmd` in a detached task that sends its reply to the connection
-    /// loop. Detached on purpose: a client that disconnects must not cancel its
-    /// commands, least of all a commissioning halfway through. Returns a frame
-    /// only when the command is refused instead.
+    /// loop. Detached on purpose: a client that disconnects must not cancel a
+    /// running command, least of all a commissioning halfway through. One that is
+    /// still queued by then is skipped. Returns a frame only when the command is
+    /// refused instead.
     fn spawn(&mut self, cmd: CommandMessage, lane: Option<Lane>) -> Option<String> {
         if self.pending >= MAX_PENDING {
             tracing::warn!("refusing {}: {MAX_PENDING} commands are already pending on this connection", cmd.command);
@@ -284,15 +287,31 @@ impl Commands {
         });
         let (controller, conn) = (self.controller.clone(), self.conn);
         let (replies, slots) = (self.replies.clone(), self.slots.clone());
+        // Taken here, not in the task, when there is nothing to wait for: such a
+        // command counts as started, also if the client sends it and hangs up
+        // before the task gets to run.
+        let free_slot = if previous.is_none() { slots.clone().try_acquire_owned().ok() } else { None };
         tokio::spawn(async move {
             let _done = done;
-            if let Some(previous) = previous {
-                let _ = previous.await;
+            let mut slot = free_slot;
+            if slot.is_none() {
+                if let Some(previous) = previous {
+                    let _ = previous.await;
+                }
+                // Only after its turn has come: a queue of commands for one offline
+                // node must not occupy the slots the other nodes need. The semaphore
+                // is never closed, so this cannot fail.
+                slot = slots.acquire_owned().await.ok();
+                // Lanes are per connection, so after a reconnect this queue would run
+                // beside the new one: a stale "off" could overtake the "on" that
+                // replaced it. Nothing to release either, a command that never ran
+                // has claimed nothing.
+                if replies.is_closed() {
+                    tracing::debug!("skipping queued {}: its connection is gone", cmd.command);
+                    return;
+                }
             }
-            // Only after its turn has come: a queue of commands for one offline
-            // node must not occupy the slots the other nodes need. The semaphore
-            // is never closed, so this cannot fail.
-            let _slot = slots.acquire_owned().await;
+            let _slot = slot;
             let (frame, _ok) = execute(&*controller, conn, cmd).await;
             if replies.send(frame).is_err() {
                 // The connection closed first. `connection_closed` already ran, so

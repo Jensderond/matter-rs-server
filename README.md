@@ -84,7 +84,8 @@ looks broken when it is not.
 Commands on one connection run concurrently, so an unreachable node does not hold
 up the rest, and replies can arrive in a different order than the requests (match
 them on `message_id`). Commands for the *same* node do run one at a time, in the
-order sent. A command keeps running when its client disconnects.
+order sent. When a client disconnects, its running commands finish and its queued
+ones are dropped.
 
 The CLI is matterjs-server's. Flags that are out of scope for v1
 (`--bluetooth-adapter`, `--ble-proxy`, `--disable-ota`, `--ota-provider-dir`,
