@@ -22,11 +22,13 @@ use std::rc::Rc;
 use embassy_time::{Duration, Instant, Timer};
 use matter_rs_controller::stack_api::{NodeConnState, StackError, StackEvent};
 use rs_matter::crypto::Crypto;
+use rs_matter::error::Error;
 use rs_matter::im::{
     AttrPath, EventPath, GenericPath, ImClient as _, SubscribeEstablished, SubscribeOutcome,
-    TxOutcome,
+    SubscribeReqBuilder, TxOutcome,
 };
 use rs_matter::sc::ExchangeInitiator as _;
+use rs_matter::tlv::TLVBuilderParent;
 use rs_matter::transport::exchange::Exchange;
 
 use crate::ctx::{
@@ -142,11 +144,6 @@ async fn establish<C: Crypto>(
     // A resubscribe orphans any report the old subscription left half-sent.
     ctx.pending_reports.borrow_mut().forget(node_id);
 
-    // All-`None` paths: every attribute and every event on every endpoint, which
-    // is the single subscription matter.js maintains per node.
-    let attr_paths = [AttrPath::from_gp(&GenericPath::new(None, None, None))];
-    let event_paths = [EventPath::from_gp(&GenericPath::new(None, None, None))];
-
     // A wildcard priming read is interview-sized — a bridge chunks for a long
     // time — so it gets the interview budget rather than the per-transaction one.
     // Phase split for the error mapping: once `initiate` has returned Ok, a
@@ -160,20 +157,7 @@ async fn establish<C: Crypto>(
         let mut chunk = loop {
             match sender.tx().await? {
                 TxOutcome::BuildRequest(builder) => {
-                    sender = builder
-                        // `false`: terminate whatever this device still thinks it
-                        // owes us. We keep exactly one subscription per node, and
-                        // any other one is a leftover we would never read.
-                        .keep_subs(false)?
-                        .min_int_floor(MIN_INTERVAL_FLOOR_SECS)?
-                        .max_int_ceil(MAX_INTERVAL_CEIL_SECS)?
-                        .attr_requests_from(&attr_paths)?
-                        .event_requests_from(&event_paths)?
-                        // Unfiltered: the controller's cache mirrors the whole
-                        // node, including other fabrics' entries in fabric-scoped
-                        // lists.
-                        .fabric_filtered(false)?
-                        .end()?;
+                    sender = build_subscribe_request(builder)?;
                 }
                 TxOutcome::GotResponse(c) => break c,
             }
@@ -226,6 +210,35 @@ async fn establish<C: Crypto>(
         Ok(established)
     }, |e| if case_up.get() { map_err_established(e) } else { map_err(e) })
     .await
+}
+
+/// Write the one subscription matter.js maintains per node: every attribute and
+/// every event on every endpoint, which all-`None` paths spell.
+///
+/// Re-run on every MRP retransmit, so it must write the same bytes each time.
+fn build_subscribe_request<P: TLVBuilderParent>(
+    builder: SubscribeReqBuilder<P>,
+) -> Result<P, Error> {
+    let everything = GenericPath::new(None, None, None);
+    let attr_paths = [AttrPath::from_gp(&everything)];
+    // Urgent, as matter.js asks (`NetworkClient.ts`): an event that is not only
+    // rides along with the next report, so a button press could arrive up to a
+    // whole `max_int` late.
+    let event_paths = [EventPath { is_urgent: Some(true), ..EventPath::from_gp(&everything) }];
+
+    builder
+        // `false`: terminate whatever this device still thinks it owes us. We
+        // keep exactly one subscription per node, and any other one is a leftover
+        // we would never read.
+        .keep_subs(false)?
+        .min_int_floor(MIN_INTERVAL_FLOOR_SECS)?
+        .max_int_ceil(MAX_INTERVAL_CEIL_SECS)?
+        .attr_requests_from(&attr_paths)?
+        .event_requests_from(&event_paths)?
+        // Unfiltered: the controller's cache mirrors the whole node, including
+        // other fabrics' entries in fabric-scoped lists.
+        .fabric_filtered(false)?
+        .end()
 }
 
 /// Owns the per-node subscription state that [`establish`] wrote, and releases it
@@ -342,6 +355,9 @@ fn backoff_delay(idx: usize) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rs_matter::im::SubscribeReq;
+    use rs_matter::tlv::{TLVElement, TLVTag, TLVWriteParent};
+    use rs_matter::utils::storage::WriteBuf;
 
     #[test]
     fn the_backoff_schedule_is_walked_then_held() {
@@ -374,6 +390,34 @@ mod tests {
     fn the_requested_ceiling_is_inside_the_deadline_it_implies() {
         assert!(liveness_deadline(MAX_INTERVAL_CEIL_SECS).as_secs() > u64::from(MAX_INTERVAL_CEIL_SECS));
         assert_eq!(MIN_INTERVAL_FLOOR_SECS, 0, "report as soon as anything changes");
+    }
+
+    // ------------------------------------------------------------ request
+
+    /// What actually goes on the wire, read back with rs-matter's own parser.
+    #[test]
+    fn the_subscribe_request_asks_for_everything_with_urgent_events() {
+        let mut buf = [0u8; 256];
+        let mut wb = WriteBuf::new(&mut buf);
+        let builder =
+            SubscribeReqBuilder::new(TLVWriteParent::new("test", &mut wb), &TLVTag::Anonymous)
+                .expect("start");
+        build_subscribe_request(builder).expect("build");
+
+        let req = SubscribeReq::new(TLVElement::new(wb.as_slice()));
+        assert!(!req.keep_subs().expect("KeepSubscriptions"));
+        assert_eq!(req.min_int_floor().expect("MinIntervalFloor"), MIN_INTERVAL_FLOOR_SECS);
+        assert_eq!(req.max_int_ceil().expect("MaxIntervalCeiling"), MAX_INTERVAL_CEIL_SECS);
+
+        let attrs = req.attr_requests().expect("AttributeRequests").expect("present");
+        let attrs: Vec<AttrPath> = attrs.iter().map(|p| p.expect("path")).collect();
+        assert_eq!(attrs, [AttrPath::default()]);
+
+        // Without `isUrgent` a device may hold a button press back until its next
+        // scheduled report.
+        let events = req.event_requests().expect("EventRequests").expect("present");
+        let events: Vec<EventPath> = events.iter().map(|p| p.expect("path")).collect();
+        assert_eq!(events, [EventPath { is_urgent: Some(true), ..Default::default() }]);
     }
 
     // ------------------------------------------------------------- expiry
