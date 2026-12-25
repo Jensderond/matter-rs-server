@@ -176,6 +176,7 @@ pub mod fake {
         pub addresses_response: Mutex<Option<Result<Vec<String>, StackError>>>,
         pub browse_response: Mutex<Option<Result<Vec<DiscoveredDevice>, StackError>>>,
         pub label_response: Mutex<Option<Result<(), StackError>>>,
+        pub remove_fabric_response: Mutex<Option<Result<(), StackError>>>,
     }
 
     impl FakeStack {
@@ -228,7 +229,7 @@ pub mod fake {
         }
         async fn remove_device_fabric(&self, node_id: u64, fabric_index: u8) -> Result<(), StackError> {
             self.log(format!("remove_device_fabric node={node_id} idx={fabric_index}"));
-            Ok(())
+            self.remove_fabric_response.lock().unwrap().take().unwrap_or(Ok(()))
         }
         async fn update_fabric_label(&self, label: String) -> Result<(), StackError> {
             self.log(format!("update_fabric_label {label}"));

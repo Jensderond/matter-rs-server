@@ -63,7 +63,18 @@ async fn do_commission(c: &MatterController, target: PaseTarget) -> Result<Value
     let attributes = match c.stack.interview(node_id).await {
         Ok(a) => a,
         Err(e) => {
-            let _ = c.stack.remove_device_fabric(node_id, outcome.device_fabric_index).await;
+            // Undone rather than kept with empty attributes: until an interview
+            // succeeds HA has no device for such a node, so nobody could see it
+            // there, let alone remove it, whereas a failed commissioning can simply
+            // be retried. (Node has no separate interview step that can fail here.)
+            if let Err(cleanup) = c.stack.remove_device_fabric(node_id, outcome.device_fabric_index).await {
+                tracing::warn!(
+                    "node {node_id} was commissioned but its interview failed ({}), and removing it from \
+                     our fabric failed too ({}); it still holds fabric index {} while this server has no \
+                     record of it, so it may need a factory reset before it can be commissioned again",
+                    e.message, cleanup.message, outcome.device_fabric_index
+                );
+            }
             return Err(commission_failed(e));
         }
     };
@@ -324,6 +335,24 @@ mod tests {
         // best-effort cleanup only: the node must NOT have been registered
         let e2 = call(&r, "get_node", json!({"node_id": 1})).await.unwrap_err();
         assert_eq!(e2.code.code(), 5);
+    }
+
+    /// The client needs the reason commissioning failed, not that of the cleanup
+    /// after it (which is logged).
+    #[tokio::test]
+    async fn a_failed_cleanup_does_not_hide_the_interview_error() {
+        use crate::stack_api::{StackError, StackErrorKind};
+        let r = rig();
+        *r.stack.commission_response.lock().unwrap() =
+            Some(Ok(CommissionOutcome { device_fabric_index: 7, address: "192.168.1.60:5540".into() }));
+        *r.stack.interview_response.lock().unwrap() =
+            Some(Err(StackError::new(StackErrorKind::Timeout, "interview timed out")));
+        *r.stack.remove_fabric_response.lock().unwrap() =
+            Some(Err(StackError::new(StackErrorKind::NodeUnreachable, "gone")));
+        let e = call(&r, "commission_with_code", json!({"code": "MT:TEST"})).await.unwrap_err();
+        assert_eq!(e.code.code(), 1);
+        assert_eq!(e.details, "Commission failed: interview timed out");
+        assert!(r.stack.remove_fabric_response.lock().unwrap().is_none(), "cleanup was attempted");
     }
 
     #[tokio::test]
