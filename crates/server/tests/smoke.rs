@@ -58,7 +58,12 @@ async fn binary_serves_health_and_ws_and_stops_on_sigterm() {
     assert!(info.contains("\"schema_version\":13"), "server_info was {info}");
     // The real controller reports the fabric it actually booted, so these prove
     // it is not the stub any more.
-    assert!(info.contains("(rs-matter/03bc8f2)"), "server_info was {info}");
+    let sdk = format!(
+        "\"matter-rs-server/{} (rs-matter/{})\"",
+        env!("CARGO_PKG_VERSION"),
+        matter_rs_stack::RS_MATTER_VERSION
+    );
+    assert!(info.contains(&sdk), "server_info was {info}");
     assert!(info.contains("\"controller_node_id\":112233"), "server_info was {info}");
 
     // SIGTERM -> clean exit 0 (a dead stack would exit 1 instead).

@@ -173,7 +173,11 @@ async fn main() {
         let _ = died_tx.send(());
     });
 
-    let sdk_version = format!("matter-rs-server/{} (rs-matter/03bc8f2)", env!("CARGO_PKG_VERSION"));
+    let sdk_version = format!(
+        "matter-rs-server/{} (rs-matter/{})",
+        env!("CARGO_PKG_VERSION"),
+        matter_rs_stack::RS_MATTER_VERSION
+    );
     let controller = matter_rs_controller::real::MatterController::new(
         Arc::new(stack.clone()),
         storage,

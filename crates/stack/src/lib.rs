@@ -30,6 +30,12 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::runtime::{Reply, StackRequest};
 
+/// The rs-matter release this crate is built on, as `server_info` reports it.
+///
+/// By hand, because a dependency's version is not available at compile time. A test
+/// below compares it with `Cargo.lock`.
+pub const RS_MATTER_VERSION: &str = "0.5.1";
+
 /// How the stack thread is configured at boot. Everything here comes from the
 /// server's CLI/config; this crate reads nothing from the environment itself.
 pub struct StackConfig {
@@ -442,6 +448,16 @@ mod tests {
         let (tx, _rx) = mpsc::unbounded_channel();
         let handle = StackHandle { tx, thread: Arc::new(Mutex::new(None)) };
         handle.shutdown().await;
+    }
+
+    #[test]
+    fn the_reported_rs_matter_version_is_the_locked_one() {
+        let lock = include_str!("../../../Cargo.lock");
+        let (_, package) = lock
+            .split_once("name = \"rs-matter\"\nversion = \"")
+            .expect("rs-matter is in Cargo.lock");
+        let (locked, _) = package.split_once('"').expect("a quoted version");
+        assert_eq!(RS_MATTER_VERSION, locked, "update RS_MATTER_VERSION");
     }
 
     #[test]

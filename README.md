@@ -134,7 +134,8 @@ every start.
     config.json      fabric_label, next_node_id, wifi_credentials, thread_datasets
     nodes/<id>.json  one file per commissioned node: dates, device fabric index,
                      addresses, and the last full attribute snapshot
-    sessions/        rs-matter's DirKvBlobStore: fabric blob + CASE resumption records
+    sessions/        rs-matter's DirKvBlobStore: CASE resumption records (its fabric slots
+                     stay empty: `server.json` owns the fabric)
 
 `sessions/` being a **directory** is a deliberate deviation from the design spec's
 single `sessions.json` — rs-matter's `DirKvBlobStore` owns that tree and we hand it
@@ -248,7 +249,7 @@ narrow the WS bind only; they do not affect the Matter transport.
   abandoned, and up to 500 ms of CASE resumption records are lost (cost: one
   handshake).
 - **`sessions/` is a directory, not the spec's `sessions.json`.** rs-matter's
-  `DirKvBlobStore` owns that tree (fabric blob + CASE resumption records); same
+  `DirKvBlobStore` owns that tree (CASE resumption records, never a fabric); same
   best-effort intent as the spec, different shape on disk.
 - **Out of scope in v1, not deviations:** no BLE commissioning, no OTA provider, no
   dashboard, no DCL. Device attestation runs with `allow_test_attestation` because
