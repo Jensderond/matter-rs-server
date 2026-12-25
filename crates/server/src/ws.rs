@@ -10,10 +10,10 @@
 //!    this against Node fixtures.
 //! 4. `start_listening` additionally flips the connection into listening
 //!    mode; controller events are forwarded as `{"event","data"}` frames
-//!    only while listening, dropped otherwise. Because the events receiver
-//!    is subscribed at connect time, any events published before
-//!    `start_listening` succeeds are drained (discarded) at that point, so
-//!    the subscription effectively begins at `start_listening`.
+//!    only while listening, dropped otherwise. The subscription begins right
+//!    *before* `start_listening` takes its node snapshot: older events are in
+//!    the snapshot already, and whatever lands while it is being built is sent
+//!    after the reply. A client may see such a change twice, but never miss it.
 //! 5. Commands run concurrently: anything that may wait on a device gets its own
 //!    task, so one offline node cannot hold up the other commands, the events,
 //!    the pings or the shutdown of a connection (Home Assistant uses exactly
@@ -109,14 +109,17 @@ async fn handle_connection(mut socket: WebSocket, state: AppState) {
                 let frame = match schedule(&cmd) {
                     Schedule::Inline => {
                         let starts_listening = cmd.command == "start_listening" && !listening;
-                        let (frame, ok) = execute(&*state.controller, conn, cmd).await;
-                        if starts_listening && ok {
-                            // The events receiver subscribed at connect time; drain
-                            // anything queued before this start_listening so events
-                            // only flow from this point forward.
-                            while events.try_recv().is_ok() {}
-                            listening = true;
+                        if starts_listening {
+                            // Before the snapshot, not after it: discarding events
+                            // afterwards loses the ones newer than the snapshot, and a
+                            // lost `node_updated` leaves that node unavailable in HA
+                            // until its next change. The controller updates its
+                            // registry before it publishes, so everything the old
+                            // receiver still held is in the snapshot.
+                            events = state.controller.subscribe_events();
                         }
+                        let (frame, ok) = execute(&*state.controller, conn, cmd).await;
+                        listening |= starts_listening && ok;
                         Some(frame)
                     }
                     Schedule::Ordered(lane) => commands.spawn(cmd, Some(lane)),

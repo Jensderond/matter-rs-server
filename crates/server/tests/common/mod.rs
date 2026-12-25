@@ -4,6 +4,8 @@ use std::sync::Arc;
 use matter_rs_controller::api::Controller;
 use matter_rs_wire::server_info::{ServerInfoMessage, MIN_SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION};
 
+/// `allow`: unused by `ws_snapshot.rs`, for the reason given on `spawn_server_multi`.
+#[allow(dead_code)]
 pub fn test_server_info() -> ServerInfoMessage {
     ServerInfoMessage {
         fabric_id: 1,
