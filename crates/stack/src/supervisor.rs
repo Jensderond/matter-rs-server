@@ -194,11 +194,22 @@ async fn establish<C: Crypto>(
             tracing::warn!("{who}: {} attribute report(s) skipped", acc.failures());
         }
         let attributes: BTreeMap<String, serde_json::Value> = acc.into_pairs().into_iter().collect();
+        // The retry intervals the device asked for: a dead session is given up after
+        // about 20 times the idle one.
+        let (idle_ms, active_ms) = ctx.matter.with_state(|s| {
+            s.sessions
+                .get_for_node(ctx.fab_idx, node_id)
+                .map(|s| (s.get_peer_idle_interval_ms(), s.get_peer_active_interval_ms()))
+                .unzip()
+        });
         tracing::info!(
-            "node {node_id}: subscription {} established, max_int {}s, {} attribute(s)",
+            "node {node_id}: subscription {} established, max_int {}s, {} attribute(s), \
+             SII/SAI {}/{} ms",
             established.subscription_id,
             established.max_int,
-            attributes.len()
+            attributes.len(),
+            idle_ms.unwrap_or_default(),
+            active_ms.unwrap_or_default()
         );
         // Rule 4: available first, then its state.
         let _ = ctx.events.send(StackEvent::NodeState {
