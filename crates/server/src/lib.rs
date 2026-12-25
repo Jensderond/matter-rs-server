@@ -1,6 +1,7 @@
 pub mod config;
 pub mod http;
 pub mod logging;
+pub mod origin;
 pub mod ws;
 
 /// Test-only, crate-wide lock over process-environment access.

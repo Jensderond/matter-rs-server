@@ -91,6 +91,21 @@ The CLI is matterjs-server's. Flags that are out of scope for v1
 `--disable-dashboard`, `--enable-test-net-dcl`, `--production-mode`) are accepted,
 warned about once at startup and ignored, so an existing unit file still starts.
 
+### `--allowed-origin`
+
+The WS API has no authentication, so any web page opened on your LAN could
+otherwise connect to it from the browser. An upgrade whose `Origin` header names
+another host or port than the server's own (`Host`) is therefore answered with a
+403. Clients that send no `Origin`, Home Assistant among them, are not affected.
+To use the API from a web page of your own, name its origin; repeat the flag for
+more than one:
+
+    --allowed-origin http://192.168.1.10:8123 --allowed-origin https://ha.example.com
+
+This is not access control. Any program that can reach port 5580 can still use the
+API (narrow that with `--listen-address` or a firewall), and so can a page that
+gets its own hostname to resolve to the server (DNS rebinding).
+
 ### `--primary-interface`
 
 **Pass it.** One interface carries mDNS and the Matter transport, and the

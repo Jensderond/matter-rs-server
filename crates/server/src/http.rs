@@ -12,6 +12,8 @@ use matter_rs_controller::api::Controller;
 pub struct AppState {
     pub controller: Arc<dyn Controller>,
     pub shutdown: tokio::sync::watch::Receiver<bool>,
+    /// `--allowed-origin`, see [`crate::origin`].
+    pub allowed_origins: Arc<[String]>,
 }
 
 pub fn build_router(state: AppState) -> Router {

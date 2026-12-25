@@ -25,6 +25,11 @@ pub struct Config {
     #[arg(long = "listen-address", env = "LISTEN_ADDRESS", value_delimiter = ',')]
     pub listen_address: Vec<String>,
 
+    /// Repeatable. A web origin (scheme://host[:port]) whose pages may use the WS
+    /// API, next to the server's own.
+    #[arg(long = "allowed-origin", value_parser = crate::origin::parse)]
+    pub allowed_origin: Vec<String>,
+
     #[arg(long = "storage-path", env = "STORAGE_PATH", default_value_os_t = default_storage_path())]
     pub storage_path: PathBuf,
 
@@ -167,6 +172,20 @@ mod tests {
             ])
             .unwrap();
             assert!(c.ble_proxy); // captured, warned about at startup, never acted on
+        });
+    }
+
+    #[test]
+    fn allowed_origin_is_repeatable_and_validated() {
+        with_clean_env(|| {
+            let c = Config::try_parse_from([
+                "matter-rs-server",
+                "--allowed-origin", "http://ha.local:8123/",
+                "--allowed-origin", "https://ha.example",
+            ])
+            .unwrap();
+            assert_eq!(c.allowed_origin, vec!["http://ha.local:8123", "https://ha.example"]);
+            assert!(Config::try_parse_from(["matter-rs-server", "--allowed-origin", "ha.local"]).is_err());
         });
     }
 

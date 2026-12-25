@@ -27,8 +27,17 @@ pub fn test_server_info() -> ServerInfoMessage {
 pub async fn spawn_server(
     controller: Arc<dyn Controller>,
 ) -> (SocketAddr, tokio::sync::watch::Sender<bool>) {
+    spawn_server_allowing(controller, &[]).await
+}
+
+/// `spawn_server` with `--allowed-origin` values.
+pub async fn spawn_server_allowing(
+    controller: Arc<dyn Controller>,
+    origins: &[&str],
+) -> (SocketAddr, tokio::sync::watch::Sender<bool>) {
     let (tx, rx) = tokio::sync::watch::channel(false);
-    let state = matter_rs_server::http::AppState { controller, shutdown: rx };
+    let allowed_origins = origins.iter().map(|o| o.to_string()).collect();
+    let state = matter_rs_server::http::AppState { controller, shutdown: rx, allowed_origins };
     let router = matter_rs_server::http::build_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -50,7 +59,7 @@ pub async fn spawn_server_multi(
     controller: Arc<dyn Controller>,
 ) -> (SocketAddr, SocketAddr, tokio::sync::watch::Sender<bool>) {
     let (tx, rx) = tokio::sync::watch::channel(false);
-    let state = matter_rs_server::http::AppState { controller, shutdown: rx };
+    let state = matter_rs_server::http::AppState { controller, shutdown: rx, allowed_origins: Arc::new([]) };
     let router = matter_rs_server::http::build_router(state);
 
     let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

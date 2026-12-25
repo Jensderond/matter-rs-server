@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message;
 
 mod common;
-use common::{spawn_server, spawn_server_multi, test_server_info};
+use common::{spawn_server, spawn_server_allowing, spawn_server_multi, test_server_info};
 
 async fn connect(addr: std::net::SocketAddr)
 -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
@@ -136,4 +136,29 @@ async fn two_listen_addresses_both_serve_health() {
         let body: Value = reqwest::get(format!("http://{addr}/health")).await.unwrap().json().await.unwrap();
         assert_eq!(body["node_count"], 0);
     }
+}
+
+/// Any web page opened on the LAN can reach this port, and browsers do not stop it
+/// from opening a WebSocket. They do name the page, in a header scripts cannot set.
+#[tokio::test]
+async fn upgrades_from_a_foreign_web_origin_are_refused() {
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error};
+    let stub = Arc::new(StubController::new(test_server_info()));
+    let (addr, _s) = spawn_server_allowing(stub, &["http://ha.local:8123"]).await;
+    let upgrade = |origin: Option<String>| async move {
+        let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
+        if let Some(origin) = origin {
+            request.headers_mut().insert("Origin", origin.parse().unwrap());
+        }
+        match tokio_tungstenite::connect_async(request).await {
+            Ok((_, response)) => response.status().as_u16(),
+            Err(Error::Http(response)) => response.status().as_u16(),
+            Err(e) => panic!("{e}"),
+        }
+    };
+    assert_eq!(upgrade(None).await, 101); // Home Assistant, and any other non-browser
+    assert_eq!(upgrade(Some(format!("http://{addr}"))).await, 101);
+    assert_eq!(upgrade(Some("http://ha.local:8123".into())).await, 101);
+    assert_eq!(upgrade(Some("http://evil.example".into())).await, 403);
+    assert_eq!(upgrade(Some("null".into())).await, 403);
 }

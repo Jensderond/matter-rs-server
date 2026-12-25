@@ -184,7 +184,11 @@ async fn main() {
     );
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let state = http::AppState { controller, shutdown: shutdown_rx };
+    let state = http::AppState {
+        controller,
+        shutdown: shutdown_rx,
+        allowed_origins: config.allowed_origin.clone().into(),
+    };
     let router = http::build_router(state);
 
     // Bind each --listen-address (or all interfaces when none given).

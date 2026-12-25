@@ -30,7 +30,8 @@ use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
-use axum::response::Response;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use futures_util::{FutureExt, SinkExt};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{mpsc, oneshot, Semaphore};
@@ -56,7 +57,14 @@ const MAX_IN_FLIGHT: usize = 16;
 /// commands, so a server that stops reading also stops answering those.
 const MAX_PENDING: usize = 1024;
 
-pub async fn ws_upgrade(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+pub async fn ws_upgrade(headers: HeaderMap, State(state): State<AppState>, ws: WebSocketUpgrade) -> Response {
+    if !crate::origin::is_allowed(&headers, &state.allowed_origins) {
+        tracing::warn!(
+            "refused a WebSocket connection from a web page at {:?}; see --allowed-origin if it is yours",
+            headers.get(header::ORIGIN)
+        );
+        return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
+    }
     ws.on_upgrade(move |socket| handle_connection(socket, state))
 }
 
