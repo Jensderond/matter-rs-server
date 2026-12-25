@@ -1,5 +1,6 @@
 //! Plain-JSON storage under --storage-path. All writes atomic (tmp + rename,
-//! same directory). server.json / config.json carry key material -> 0600.
+//! same directory). server.json / config.json carry key material -> 0600;
+//! sessions/ (written by rs-matter) holds CASE shared secrets -> 0700.
 //! nodes/<id>.json holds the served attribute cache verbatim.
 
 use std::collections::BTreeMap;
@@ -125,7 +126,19 @@ pub struct Storage { root: PathBuf }
 impl Storage {
     pub fn open(root: &Path) -> io::Result<Self> {
         std::fs::create_dir_all(root.join("nodes"))?;
-        std::fs::create_dir_all(root.join("sessions"))?;
+        let sessions = root.join("sessions");
+        std::fs::create_dir_all(&sessions)?;
+        // rs-matter writes the files in there with the default umask, so the
+        // directory is what keeps other users out. On every start, not just when
+        // it is created: existing installs have it at 0755. A filesystem without
+        // permissions must not keep the server from starting.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) = std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)) {
+                tracing::warn!("could not restrict {sessions:?} to its owner, and it holds session secrets: {e}");
+            }
+        }
         Ok(Self { root: root.to_path_buf() })
     }
 
@@ -355,6 +368,20 @@ mod tests {
         // key material is base64 in the file, not JSON arrays
         let raw = std::fs::read_to_string(d.path().join("server.json")).unwrap();
         assert!(!raw.contains("[1,1,1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sessions_dir_is_0700_also_when_it_already_exists() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp();
+        let sessions = d.path().join("sessions");
+        let mode = || std::fs::metadata(&sessions).unwrap().permissions().mode() & 0o777;
+        Storage::open(d.path()).unwrap();
+        assert_eq!(mode(), 0o700);
+        std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Storage::open(d.path()).unwrap();
+        assert_eq!(mode(), 0o700);
     }
 
     /// Corruption must never read back as "no identity yet", while config and

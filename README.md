@@ -109,7 +109,10 @@ Neither appears on Linux.
 ## Storage layout
 
 Everything lives under `--storage-path` (default `~/.matter_server`), JSON,
-written atomically (temp file + rename). Key material is `0600`.
+written atomically (temp file + rename). The files with key material, `server.json`
+and `config.json`, are `0600`. rs-matter writes the files in `sessions/`, which hold
+CASE shared secrets, with the default umask, so that directory is made `0700` on
+every start.
 
     server.json      fabric identity: CA private key, RCAC, controller key + NOC, IPK
     config.json      fabric_label, next_node_id, wifi_credentials, thread_datasets
