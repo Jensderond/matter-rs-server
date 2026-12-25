@@ -16,7 +16,8 @@ use matter_rs_gen::{Cluster, Cmd};
 use rs_matter::crypto::Crypto;
 use rs_matter::error::{Error, ErrorCode};
 use rs_matter::im::{
-    AttrDataTag, AttrPath, CmdDataTag, CmdResp, GenericPath, IMStatusCode, ImClient, TxOutcome,
+    AttrDataTag, AttrPath, CmdDataTag, CmdResp, GenericPath, IMStatusCode, ImClient, Status,
+    TxOutcome,
 };
 use rs_matter::sc::ExchangeInitiator as _;
 use rs_matter::tlv::{TLVElement, TLVTag, TLVWrite, ToTLV};
@@ -351,7 +352,7 @@ pub(crate) async fn invoke<C: Crypto>(
                             }
                             CmdResp::Status(s) => {
                                 if s.status.status != IMStatusCode::Success {
-                                    result = Err(command_failed(command_name, s.status.status));
+                                    result = Err(command_failed(command_name, &s.status));
                                 }
                             }
                         }
@@ -411,24 +412,29 @@ fn encode_command_args(
 /// Deliberately not routed through `IMStatusCode::to_error_code`: that maps
 /// `NotFound` onto `ErrorCode::NotFound`, which `map_err` reads as "mDNS could
 /// not resolve the node" — the opposite of what a per-command NotFound means.
-fn command_failed(command_name: &str, status: IMStatusCode) -> StackError {
-    let kind = match status {
+///
+/// The cluster-specific status is appended when the device sent one: the IM status
+/// next to it is usually a bare `Failure`, and the reason is only in there.
+fn command_failed(command_name: &str, status: &Status) -> StackError {
+    let kind = match status.status {
         IMStatusCode::Busy => StackErrorKind::Busy,
         IMStatusCode::Timeout => StackErrorKind::Timeout,
         _ => StackErrorKind::Sdk,
     };
-    StackError::new(
-        kind,
-        format!(
-            "Command \"{command_name}\" failed with IM status {status:?} (0x{:02x})",
-            status as u8
-        ),
-    )
+    let mut message = format!(
+        "Command \"{command_name}\" failed with IM status {:?} (0x{:02x})",
+        status.status, status.status as u8
+    );
+    if let Some(cluster_status) = status.cluster_status {
+        message.push_str(&format!(", cluster status 0x{cluster_status:02x}"));
+    }
+    StackError::new(kind, message)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rs_matter::tlv::FromTLV as _;
     use serde_json::json;
 
     #[test]
@@ -546,6 +552,34 @@ mod tests {
         // The build closure is `FnMut` and re-run on every MRP retransmit, so
         // re-tagging the same element twice must produce identical bytes.
         assert_eq!(retagged, retag());
+    }
+
+    /// From the wire on: the `StatusIB` a device answers a refused command with,
+    /// here `OpenCommissioningWindow` while a window is already open.
+    #[test]
+    fn a_failed_command_reports_the_cluster_status() {
+        // {0: 0x01 (Failure), 1: 0x02 (AdministratorCommissioning: Busy)}
+        let tlv = [0x15, 0x24, 0x00, 0x01, 0x24, 0x01, 0x02, 0x18];
+        let status = Status::from_tlv(&TLVElement::new(&tlv)).expect("StatusIB");
+        let e = command_failed("openCommissioningWindow", &status);
+        assert_eq!(e.kind, StackErrorKind::Sdk);
+        assert_eq!(
+            e.message,
+            "Command \"openCommissioningWindow\" failed with IM status Failure (0x01), \
+             cluster status 0x02"
+        );
+    }
+
+    #[test]
+    fn a_failed_command_without_a_cluster_status_names_the_im_status_alone() {
+        let e = command_failed("toggle", &Status::new(IMStatusCode::UnsupportedCommand, None));
+        assert_eq!(
+            e.message,
+            "Command \"toggle\" failed with IM status UnsupportedCommand (0x81)"
+        );
+        // The kind still follows the IM status.
+        let busy = Status::new(IMStatusCode::Busy, core::num::NonZeroU8::new(2));
+        assert_eq!(command_failed("toggle", &busy).kind, StackErrorKind::Busy);
     }
 
     #[test]
