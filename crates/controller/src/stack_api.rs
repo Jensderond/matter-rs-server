@@ -163,10 +163,12 @@ pub mod fake {
     use super::*;
     use std::sync::Mutex;
 
+    type AttributeValues = Vec<(String, Value)>;
+
     #[derive(Default)]
     pub struct FakeStack {
         pub calls: Mutex<Vec<String>>,
-        pub read_response: Mutex<Option<Result<Vec<(String, Value)>, StackError>>>,
+        pub read_response: Mutex<Option<Result<AttributeValues, StackError>>>,
         pub invoke_response: Mutex<Option<Result<Value, StackError>>>,
         pub write_response: Mutex<Option<Result<u8, StackError>>>,
         pub commission_response: Mutex<Option<Result<CommissionOutcome, StackError>>>,

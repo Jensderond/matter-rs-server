@@ -324,7 +324,7 @@ pub fn validate_credential_id(id: &str, existing: impl Iterator<Item = String>) 
 }
 
 pub fn validate_thread_dataset(hex: &str) -> Result<(), String> {
-    if hex.is_empty() || hex.len() % 2 != 0 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("Invalid Thread operational dataset: must be a non-empty hex string with even length (each byte is two hex characters)".into());
     }
     Ok(())
