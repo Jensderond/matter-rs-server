@@ -8,6 +8,7 @@
 //! rs-matter's MRP retries would otherwise keep the request alive far past any
 //! caller's patience.
 
+use core::future::Future;
 use core::pin::pin;
 
 use embassy_futures::select::{select, Either};
@@ -17,6 +18,7 @@ use matter_rs_controller::stack_api::{
 };
 use rs_matter::cert::MAX_CERT_TLV_AND_ASN1_LEN;
 use rs_matter::crypto::Crypto;
+use rs_matter::error::{Error, ErrorCode};
 use rs_matter::pairing::qr::QrPayload;
 use rs_matter::transport::network::mdns::CommissionableFilter;
 use rs_matter::transport::network::Address;
@@ -39,9 +41,9 @@ pub(crate) async fn commission<C: Crypto>(
     ctx: &StackCtx<C>,
     req: CommissionRequest,
 ) -> Result<CommissionOutcome, StackError> {
-    // 1. Resolve the passcode and the address to run PASE against.
+    // 1. Resolve the passcode and the addresses to run PASE against.
     let mut qr_buf = [0u8; QR_BUF_LEN];
-    let (passcode, addr) = resolve_target(ctx, &req.target, &mut qr_buf).await?;
+    let (passcode, addrs) = resolve_target(ctx, &req.target, &mut qr_buf).await?;
 
     // 2. A NocGenerator over the persisted CA. RCAC-direct: the signer *is* the
     //    root key and the ICAC is empty, because matter.js rejects rs-matter's
@@ -73,13 +75,16 @@ pub(crate) async fn commission<C: Crypto>(
     // 3. Phase 1 — ArmFailSafe .. AddNOC over PASE. The device's attestation is
     //    not verified: rs-matter has no PAA-chain verification path yet. Accepted
     //    v1 gap.
-    let (_pase, device_fabric_index) = {
+    let (_pase, device_fabric_index, addr) = {
         let fut = pin!(async {
-            let pase = commissioner::PaseSession::establish(ctx, addr, passcode).await?;
+            let (pase, addr) = first_reachable(&addrs, |addr| {
+                commissioner::PaseSession::establish(ctx, addr, passcode)
+            })
+            .await?;
             let fabric_index =
                 commissioner::add_to_fabric(ctx, &pase, &mut noc_generator, req.node_id).await?;
             // Kept open until commissioning is over, as CHIP does.
-            Ok((pase, fabric_index))
+            Ok((pase, fabric_index, addr))
         });
         let timeout = pin!(Timer::after(Duration::from_secs(COMMISSION_TIMEOUT_SECS)));
         match select(fut, timeout).await {
@@ -137,14 +142,45 @@ pub(crate) async fn commission<C: Crypto>(
     Ok(CommissionOutcome { device_fabric_index: device_fabric_index.get(), address })
 }
 
-/// `(passcode, address)` for the PASE handshake.
+/// Run `connect` against each of a device's `addrs` in turn, up to the first that
+/// answers, and return that one along with the outcome.
+///
+/// rs-matter ranks the addresses by how likely they are to work, but cannot know our
+/// routes: a global IPv6 address goes before a unique local one, even on a host that
+/// only has a route to the latter.
+///
+/// Only a `TxTimeout` moves on to the next: nothing we sent was acknowledged, which
+/// is also what a send the kernel refused ends in. Anything else came from the device
+/// (a wrong passcode, say) or concerns us, and would be no different elsewhere.
+async fn first_reachable<T, F>(
+    addrs: &[Address],
+    mut connect: impl FnMut(Address) -> F,
+) -> Result<(T, Address), Error>
+where
+    F: Future<Output = Result<T, Error>>,
+{
+    let mut last = Error::from(ErrorCode::NotFound);
+    for &addr in addrs {
+        match connect(addr).await {
+            Ok(v) => return Ok((v, addr)),
+            Err(e) if e.code() == ErrorCode::TxTimeout => {
+                tracing::warn!("no answer from {}", addr_to_string(&addr));
+                last = e;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
+}
+
+/// `(passcode, addresses)` for the PASE handshake, the addresses best first.
 ///
 /// `qr_buf` is the caller's scratch because a parsed `QrPayload` borrows from it.
 async fn resolve_target<C: Crypto>(
     ctx: &StackCtx<C>,
     target: &PaseTarget,
     qr_buf: &mut [u8],
-) -> Result<(u32, Address), StackError> {
+) -> Result<(u32, Vec<Address>), StackError> {
     let (passcode, filter) = match target {
         PaseTarget::Code { code } => parse_pairing_code(code.trim(), qr_buf)?,
         PaseTarget::OnNetwork { passcode, long_discriminator, short_discriminator, vendor_id } => (
@@ -164,15 +200,18 @@ async fn resolve_target<C: Crypto>(
             },
         ),
         // No discovery needed: the caller told us exactly where to knock.
-        PaseTarget::Address { passcode, addr } => return Ok((*passcode, parse_socket_addr(addr)?)),
+        PaseTarget::Address { passcode, addr } => {
+            return Ok((*passcode, vec![parse_socket_addr(addr)?]))
+        }
     };
 
     // Through `browse_one` rather than the transport directly, so the wait for the
     // shared browse slot is bounded too — see its doc comment.
-    let (addr, instance) = discovery::browse_one(ctx, &filter, BROWSE_TIMEOUT).await?;
-    tracing::info!("discovered commissionable {instance:016X} at {addr}");
+    let (addrs, instance) = discovery::browse_one(ctx, &filter, BROWSE_TIMEOUT).await?;
+    let all: Vec<String> = addrs.iter().map(addr_to_string).collect();
+    tracing::info!("discovered commissionable {instance:016X} at {}", all.join(", "));
 
-    Ok((passcode, addr))
+    Ok((passcode, addrs))
 }
 
 /// A `MT:` QR string or an 11-/21-digit manual pairing code -> the passcode plus
@@ -198,7 +237,7 @@ fn parse_pairing_code(
 
 /// A malformed code is the caller's mistake, not the SDK's — a mistyped digit
 /// must read as `InvalidArguments` rather than as an opaque stack failure.
-fn invalid_code(what: &str, e: rs_matter::error::Error) -> StackError {
+fn invalid_code(what: &str, e: Error) -> StackError {
     StackError::new(StackErrorKind::InvalidArguments, format!("invalid {what}: Error::{e}"))
 }
 
@@ -212,6 +251,42 @@ fn parse_socket_addr(addr: &str) -> Result<Address, StackError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use embassy_futures::block_on;
+
+    /// Connect to three addresses that answer with `outcomes`; the result, and how
+    /// many were tried.
+    fn try_addresses(outcomes: [Result<(), ErrorCode>; 3]) -> (Result<Address, ErrorCode>, usize) {
+        let addrs: Vec<Address> = (1..=3)
+            .map(|i| parse_socket_addr(&format!("[fd00::{i}]:5540")).expect("literal"))
+            .collect();
+        let mut tried = Vec::new();
+        let result = block_on(first_reachable(&addrs, |addr| {
+            tried.push(addr);
+            core::future::ready(outcomes[tried.len() - 1].map_err(Error::from))
+        }));
+        assert_eq!(tried, addrs[..tried.len()], "best first, none skipped");
+        (result.map(|((), addr)| addr).map_err(|e| e.code()), tried.len())
+    }
+
+    #[test]
+    fn an_address_that_does_not_answer_is_followed_by_the_next() {
+        let dead = Err(ErrorCode::TxTimeout);
+        let second = parse_socket_addr("[fd00::2]:5540").expect("literal");
+        assert_eq!(try_addresses([dead, Ok(()), Ok(())]), (Ok(second), 2));
+        // The error of the last one is what is left to report.
+        assert_eq!(try_addresses([dead; 3]), (Err(ErrorCode::TxTimeout), 3));
+    }
+
+    /// Every address leads to the same device. After an answer from it, trying the
+    /// next would only spend another of its few passcode attempts.
+    #[test]
+    fn an_answer_from_the_device_is_final() {
+        // `Invalid` is what rs-matter makes of a wrong passcode; `RxTimeout` means it
+        // acknowledged our message and then said nothing.
+        for code in [ErrorCode::Invalid, ErrorCode::Busy, ErrorCode::RxTimeout] {
+            assert_eq!(try_addresses([Err(code), Ok(()), Ok(())]), (Err(code), 1));
+        }
+    }
 
     /// The canonical Matter test device's QR: passcode 20202021, discriminator
     /// 3840. The filter must carry the *long* discriminator, because that is what

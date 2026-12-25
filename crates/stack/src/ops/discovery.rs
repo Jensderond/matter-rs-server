@@ -89,8 +89,9 @@ pub(crate) async fn browse<C: Crypto>(
             &mut found,
         )
         .await;
-        for (addr, instance) in found {
-            sweep.push(&addr_to_string(&addr), instance);
+        for (addrs, instance) in found {
+            // Never empty, see `browse_until_found`. The wire has room for one.
+            sweep.push(&addr_to_string(&addrs[0]), instance);
         }
 
         if let Err(e) = result {
@@ -105,20 +106,20 @@ pub(crate) async fn browse<C: Crypto>(
     Ok(sweep.into_devices())
 }
 
-/// The first device matching `filter`, or `NodeUnreachable` when none turned up
-/// within `budget`.
+/// The addresses, best first and never empty, and instance id of the first device
+/// matching `filter`, or `NodeUnreachable` when none turned up within `budget`.
 pub(crate) async fn browse_one<C: Crypto>(
     ctx: &StackCtx<C>,
     filter: &CommissionableFilter,
     budget: Duration,
-) -> Result<(Address, u64), StackError> {
+) -> Result<(Vec<Address>, u64), StackError> {
     let mut found = Vec::new();
     browse_new(ctx, filter, &[], 1, budget, &mut found).await?;
     // `Ok` means at least one was found.
     found.pop().ok_or_else(|| map_err(ErrorCode::NotFound.into()))
 }
 
-/// Browse until a device not in `exclude` turns up, and append its address and
+/// Browse until a device not in `exclude` turns up, and append its addresses and
 /// instance id to `found` — along with those of any others heard at the same
 /// time, up to `limit`.
 ///
@@ -134,7 +135,7 @@ async fn browse_new<C: Crypto>(
     exclude: &[u64],
     limit: usize,
     budget: Duration,
-    found: &mut Vec<(Address, u64)>,
+    found: &mut Vec<(Vec<Address>, u64)>,
 ) -> Result<(), StackError> {
     // The outer timer is derived from the same `ms` as the inner budget rather than
     // from `budget` directly, so the two are always comparable.
@@ -162,7 +163,7 @@ async fn browse_until_found<C: Crypto>(
     exclude: &[u64],
     limit: usize,
     budget: Duration,
-    found: &mut Vec<(Address, u64)>,
+    found: &mut Vec<(Vec<Address>, u64)>,
 ) -> Result<(), Error> {
     let transport = ctx.matter.transport();
     let query = MdnsBrowseQuery::Commissionable(filter.clone());
@@ -191,7 +192,10 @@ async fn browse_until_found<C: Crypto>(
             let timeout = remaining_budget(deadline, Instant::now()).min(RESOLVE_TIMEOUT);
             let resolve = pin!(transport.resolve_commissionable_addrs(id));
             match select(resolve, Timer::after(timeout)).await {
-                Either::First(Ok(addrs)) => found.extend(addrs.first().map(|addr| (*addr, id))),
+                Either::First(Ok(addrs)) if !addrs.is_empty() => found.push((addrs.to_vec(), id)),
+                Either::First(Ok(_)) => {
+                    tracing::debug!("commissionable {id:016X} resolved without an address");
+                }
                 Either::First(Err(e)) => {
                     tracing::debug!("commissionable {id:016X} did not resolve: Error::{e}");
                 }
