@@ -4,6 +4,15 @@
 //! per-device fabric-index match is best-effort with a loud fallback to 0
 //! (invalid in Matter, so RemoveFabric(0) is rejected instead of evicting
 //! someone else's admin — fail safe, never plausible).
+//!
+//! Two store layouts exist, and one store can carry both. matterjs-server's own
+//! (matter.js "native") layout keeps the fabric in `fabrics.fabrics` and one
+//! record per paired device under `nodes.<peer>.endpoints.0.commissioning`.
+//! Stores imported from the python server additionally got
+//! `credentials.fabric` (up to 1.5) and `nodes.commissionedNodes`. The native
+//! records are what matterjs-server runs on, so they win: 1.5 and later never
+//! update the imported copies, which then miss devices paired since and keep
+//! devices removed since.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -17,7 +26,7 @@ use matter_rs_controller::storage::{format_node_date, normalize_fabric_label, Co
 #[derive(Debug, thiserror::Error)]
 pub enum ConvertError {
     #[error("missing {0} in the matter.js store")]
-    Missing(&'static str),
+    Missing(String),
     #[error("{context}: {source}")]
     Decode {
         context: String,
@@ -84,30 +93,30 @@ pub struct NodePlan {
 fn need<'a>(
     obj: &'a serde_json::Map<String, Value>,
     key: &str,
-    full: &'static str,
+    full: &str,
 ) -> Result<&'a Value, ConvertError> {
-    obj.get(key).ok_or(ConvertError::Missing(full))
+    obj.get(key).ok_or_else(|| ConvertError::Missing(full.to_string()))
 }
 
-fn as_object<'a>(v: &'a Value, full: &'static str) -> Result<&'a serde_json::Map<String, Value>, ConvertError> {
+fn as_object<'a>(v: &'a Value, full: &str) -> Result<&'a serde_json::Map<String, Value>, ConvertError> {
     v.as_object()
         .ok_or_else(|| ConvertError::Invalid(format!("{full} is not an object")))
 }
 
-fn u64_field(v: &Value, path: &'static str) -> Result<u64, ConvertError> {
+fn u64_field(v: &Value, path: &str) -> Result<u64, ConvertError> {
     decode::as_u64(v).map_err(|source| ConvertError::Decode { context: path.to_string(), source })
 }
 
-fn bytes_field(v: &Value, path: &'static str) -> Result<Vec<u8>, ConvertError> {
+fn bytes_field(v: &Value, path: &str) -> Result<Vec<u8>, ConvertError> {
     decode::as_bytes(v).map_err(|source| ConvertError::Decode { context: path.to_string(), source })
 }
 
-fn str_field<'a>(v: &'a Value, path: &'static str) -> Result<&'a str, ConvertError> {
+fn str_field<'a>(v: &'a Value, path: &str) -> Result<&'a str, ConvertError> {
     decode::as_str(v).map_err(|source| ConvertError::Decode { context: path.to_string(), source })
 }
 
 /// `Invalid`, naming the field and both lengths (expected vs. got).
-fn check_len(bytes: &[u8], expected: usize, field: &'static str) -> Result<(), ConvertError> {
+fn check_len(bytes: &[u8], expected: usize, field: &str) -> Result<(), ConvertError> {
     if bytes.len() != expected {
         return Err(ConvertError::Invalid(format!(
             "{field} must be {expected} bytes, got {}",
@@ -117,60 +126,80 @@ fn check_len(bytes: &[u8], expected: usize, field: &'static str) -> Result<(), C
     Ok(())
 }
 
+type JsonObject = serde_json::Map<String, Value>;
+
+/// The controller's own fabric in `fabrics.fabrics`, with its dotted path:
+/// the entry whose root certificate is the CA's. That is how matter.js picks it
+/// too (`FabricAuthority.defaultFabric`).
+fn native_fabric<'a>(
+    db: &'a JsDb,
+    rcac_tlv: &[u8],
+) -> Result<Option<(&'a JsonObject, String)>, ConvertError> {
+    let Some(list) = db.field("fabrics", "fabrics") else { return Ok(None) };
+    let list = list
+        .as_array()
+        .ok_or_else(|| ConvertError::Invalid("fabrics.fabrics is not an array".to_string()))?;
+    let mut ours = list.iter().enumerate().filter_map(|(i, entry)| {
+        let entry = entry.as_object()?;
+        let root = decode::as_bytes(entry.get("rootCert")?).ok()?;
+        (root == rcac_tlv).then(|| (entry, format!("fabrics.fabrics[{i}]")))
+    });
+    let found = ours.next();
+    if ours.next().is_some() {
+        return Err(ConvertError::Invalid(
+            "fabrics.fabrics holds more than one fabric under this controller's CA; refusing to pick".to_string(),
+        ));
+    }
+    Ok(found)
+}
+
 /// Read the source fabric's identity out of the replayed matter.js store.
 /// Strict: every missing context/field names its full dotted path, and every
 /// wrong-length key is refused rather than migrated.
 pub fn read_source_fabric(db: &JsDb) -> Result<SourceFabric, ConvertError> {
-    let credentials = db.get("credentials").ok_or(ConvertError::Missing("credentials"))?;
-    let fabric = need(credentials, "fabric", "credentials.fabric")?;
-    let fabric = as_object(fabric, "credentials.fabric")?;
-
-    let fabric_id = u64_field(
-        need(fabric, "fabricId", "credentials.fabric.fabricId")?,
-        "credentials.fabric.fabricId",
-    )?;
-    let controller_node_id = u64_field(
-        need(fabric, "nodeId", "credentials.fabric.nodeId")?,
-        "credentials.fabric.nodeId",
-    )?;
-    let root_vendor_id = u64_field(
-        need(fabric, "rootVendorId", "credentials.fabric.rootVendorId")?,
-        "credentials.fabric.rootVendorId",
-    )?;
-    let vendor_id: u16 = u16::try_from(root_vendor_id).map_err(|_| {
-        ConvertError::Invalid(format!(
-            "credentials.fabric.rootVendorId {root_vendor_id} does not fit in a u16"
-        ))
-    })?;
-
-    let label = match fabric.get("label") {
-        Some(v) => str_field(v, "credentials.fabric.label")?.to_string(),
-        None => String::new(),
+    let rcac_tlv = match db.field("certificates", "rootCertBytes") {
+        Some(v) => Some(bytes_field(v, "certificates.rootCertBytes")?),
+        None => None,
+    };
+    let native = match &rcac_tlv {
+        Some(rcac) => native_fabric(db, rcac)?,
+        None => None,
+    };
+    let (fabric, path) = match native {
+        Some(found) => found,
+        None => {
+            let imported = db.field("credentials", "fabric").ok_or_else(|| {
+                ConvertError::Missing(
+                    "the controller's fabric (looked in fabrics.fabrics and credentials.fabric)".to_string(),
+                )
+            })?;
+            (as_object(imported, "credentials.fabric")?, "credentials.fabric".to_string())
+        }
+    };
+    let at = |field: &str| format!("{path}.{field}");
+    let scalar = |field: &str| u64_field(need(fabric, field, &at(field))?, &at(field));
+    let key_bytes = |field: &str, len: usize| {
+        let bytes = bytes_field(need(fabric, field, &at(field))?, &at(field))?;
+        check_len(&bytes, len, &at(field))?;
+        Ok::<_, ConvertError>(bytes)
     };
 
-    let ipk_epoch_key = bytes_field(
-        need(fabric, "identityProtectionKey", "credentials.fabric.identityProtectionKey")?,
-        "credentials.fabric.identityProtectionKey",
-    )?;
-    check_len(&ipk_epoch_key, 16, "credentials.fabric.identityProtectionKey")?;
+    let fabric_id = scalar("fabricId")?;
+    let controller_node_id = scalar("nodeId")?;
+    let root_vendor_id = scalar("rootVendorId")?;
+    let vendor_id: u16 = u16::try_from(root_vendor_id).map_err(|_| {
+        ConvertError::Invalid(format!("{} {root_vendor_id} does not fit in a u16", at("rootVendorId")))
+    })?;
+    let label = match fabric.get("label") {
+        Some(v) => str_field(v, &at("label"))?.to_string(),
+        None => String::new(),
+    };
+    let ipk_epoch_key = key_bytes("identityProtectionKey", 16)?;
+    let operational_ipk = key_bytes("operationalIdentityProtectionKey", 16)?;
+    let operational_id = key_bytes("operationalId", 8)?;
 
-    let operational_ipk = bytes_field(
-        need(
-            fabric,
-            "operationalIdentityProtectionKey",
-            "credentials.fabric.operationalIdentityProtectionKey",
-        )?,
-        "credentials.fabric.operationalIdentityProtectionKey",
-    )?;
-    check_len(&operational_ipk, 16, "credentials.fabric.operationalIdentityProtectionKey")?;
-
-    let operational_id = bytes_field(
-        need(fabric, "operationalId", "credentials.fabric.operationalId")?,
-        "credentials.fabric.operationalId",
-    )?;
-    check_len(&operational_id, 8, "credentials.fabric.operationalId")?;
-
-    let certificates = db.get("certificates").ok_or(ConvertError::Missing("certificates"))?;
+    let certificates =
+        db.get("certificates").ok_or_else(|| ConvertError::Missing("certificates".to_string()))?;
     let root_key_pair = need(certificates, "rootKeyPair", "certificates.rootKeyPair")?;
     let root_key_pair = as_object(root_key_pair, "certificates.rootKeyPair")?;
     let ca_private_key = bytes_field(
@@ -178,11 +207,8 @@ pub fn read_source_fabric(db: &JsDb) -> Result<SourceFabric, ConvertError> {
         "certificates.rootKeyPair.privateKey",
     )?;
     check_len(&ca_private_key, 32, "certificates.rootKeyPair.privateKey")?;
-
-    let rcac_tlv = bytes_field(
-        need(certificates, "rootCertBytes", "certificates.rootCertBytes")?,
-        "certificates.rootCertBytes",
-    )?;
+    let rcac_tlv =
+        rcac_tlv.ok_or_else(|| ConvertError::Missing("certificates.rootCertBytes".to_string()))?;
 
     Ok(SourceFabric {
         fabric_id,
@@ -195,6 +221,96 @@ pub fn read_source_fabric(db: &JsDb) -> Result<SourceFabric, ConvertError> {
         ca_private_key,
         rcac_tlv,
     })
+}
+
+/// One paired device according to matter.js's own peer records.
+pub struct Peer<'a> {
+    /// matter.js's local name for it (`peer3`); unrelated to the node id.
+    pub name: &'a str,
+    pub node_id: u64,
+    commissioning: &'a JsonObject,
+}
+
+/// Every peer record in the store, sorted into what can be done with it.
+#[derive(Default)]
+pub struct Peers<'a> {
+    pub paired: Vec<Peer<'a>>,
+    /// Paired (it has an address), but not to a node on our fabric that we can
+    /// name. Full sentences.
+    pub unmappable: Vec<String>,
+    /// No operational address: found during discovery, or left behind by a
+    /// failed pairing. matterjs-server does not list these either.
+    pub unpaired: Vec<&'a str>,
+}
+
+/// Read `nodes.<peer>.endpoints.0.commissioning` for every peer. A record with
+/// a `peerAddress` is a paired device; that is matter.js's own definition
+/// (`ClientNode.peerAddress`).
+pub fn read_peers(db: &JsDb) -> Peers<'_> {
+    // Known in every real store; without it the peers' own index is trusted.
+    let our_index = db
+        .field("certificates", "rootCertBytes")
+        .and_then(|v| decode::as_bytes(v).ok())
+        .and_then(|rcac| native_fabric(db, &rcac).ok().flatten())
+        .and_then(|(fabric, _)| decode::as_u64(fabric.get("fabricIndex")?).ok());
+
+    let names: std::collections::BTreeSet<&str> = db
+        .context_keys()
+        .filter_map(|c| c.strip_prefix("nodes.")?.split('.').next())
+        .collect();
+    let mut peers = Peers::default();
+    for name in names {
+        let commissioning = db.get(&format!("nodes.{name}.endpoints.0.commissioning"));
+        let address = commissioning
+            .and_then(|c| c.get("peerAddress"))
+            .filter(|a| !a.is_null() && !decode::is_undefined(a));
+        let (Some(commissioning), Some(address)) = (commissioning, address) else {
+            peers.unpaired.push(name);
+            continue;
+        };
+        let part = |field: &str| decode::as_u64(address.get(field)?).ok();
+        match (part("nodeId"), part("fabricIndex")) {
+            (Some(node_id), Some(index)) if our_index.is_none_or(|ours| ours == index) => {
+                peers.paired.push(Peer { name, node_id, commissioning });
+            }
+            (Some(node_id), Some(index)) => peers.unmappable.push(format!(
+                "{name} is node {node_id} on fabric index {index}, which is not the controller's fabric"
+            )),
+            _ => peers.unmappable.push(format!("{name} has a peerAddress that cannot be read")),
+        }
+    }
+    peers
+}
+
+/// Every node id the store connects to our fabric, with where it was seen.
+/// Deliberately collected apart from [`plan_nodes`], which it is used to check.
+pub fn visible_node_ids(
+    db: &JsDb,
+    root_public_key: &[u8],
+) -> std::collections::BTreeMap<u64, &'static str> {
+    let mut seen = std::collections::BTreeMap::new();
+    for node_id in fabric_index_by_node_id(db, root_public_key).into_keys() {
+        seen.insert(node_id, "a cached fabric table");
+    }
+    for (key, _) in db
+        .field("nodes", "commissionedNodes")
+        .and_then(|v| decode::as_map_entries(v).ok())
+        .unwrap_or_default()
+    {
+        if let Ok(node_id) = decode::as_u64(&key) {
+            seen.insert(node_id, "nodes.commissionedNodes");
+        }
+    }
+    for peer in read_peers(db).paired {
+        seen.insert(peer.node_id, "a peer record");
+    }
+    seen
+}
+
+/// The id matterjs-server would hand out next (`nextNodeId` in its `config`
+/// namespace): past every id it ever used, including removed devices'.
+pub fn source_next_node_id(config: &JsDb) -> Option<u64> {
+    config.field("values", "nextNodeId").and_then(|v| decode::as_u64(v).ok())
 }
 
 /// Scan every cached Operational Credentials `fabrics` attribute
@@ -276,40 +392,74 @@ fn fabric_index_by_node_id(
     map
 }
 
-/// Build the planned `NodeRecord`s from `nodes.commissionedNodes`. An absent
-/// field or context is a fabric with zero commissioned nodes — legal, not an
-/// error. Sorted by `node_id` ascending for deterministic reports and files.
-pub fn plan_nodes(db: &JsDb, root_public_key: &[u8]) -> Result<Vec<NodePlan>, ConvertError> {
-    let Some(nodes_ctx) = db.get("nodes") else { return Ok(Vec::new()) };
-    let Some(commissioned) = nodes_ctx.get("commissionedNodes") else { return Ok(Vec::new()) };
+/// What either layout says about one node, before the fabric index is matched.
+#[derive(Default)]
+struct NodeFacts {
+    date_ms: Option<u64>,
+    addresses: Vec<String>,
+}
 
+/// `nodes.commissionedNodes`: written by the python import, kept up to date by
+/// matterjs-server up to 1.4 only.
+fn imported_nodes(db: &JsDb) -> Result<std::collections::BTreeMap<u64, NodeFacts>, ConvertError> {
+    let mut nodes = std::collections::BTreeMap::new();
+    let Some(commissioned) = db.field("nodes", "commissionedNodes") else { return Ok(nodes) };
     let entries = decode::as_map_entries(commissioned).map_err(|source| ConvertError::Decode {
         context: "nodes.commissionedNodes".to_string(),
         source,
     })?;
-
-    let index_by_node = fabric_index_by_node_id(db, root_public_key);
-
-    let mut plans = Vec::with_capacity(entries.len());
     for (key, value) in entries {
         let node_id = u64_field(&key, "nodes.commissionedNodes[key]")?;
         let obj = as_object(&value, "nodes.commissionedNodes[value]")?;
-
-        let discovered_ms = match obj.get("discoveryData").and_then(|d| d.get("discoveredAt")) {
+        let date_ms = match obj.get("discoveryData").and_then(|d| d.get("discoveredAt")) {
             Some(v) => Some(u64_field(v, "nodes.commissionedNodes[value].discoveryData.discoveredAt")?),
             None => None,
         };
-        let date = match discovered_ms {
-            Some(ms) => format_node_date(UNIX_EPOCH + Duration::from_millis(ms)),
-            None => format_node_date(SystemTime::now()),
-        };
-
         let addresses = match obj.get("operationalServerAddress").and_then(|a| a.get("ip")) {
             Some(v) => {
                 let ip = str_field(v, "nodes.commissionedNodes[value].operationalServerAddress.ip")?;
                 vec![ip_of(ip)]
             }
             None => Vec::new(),
+        };
+        nodes.insert(node_id, NodeFacts { date_ms, addresses });
+    }
+    Ok(nodes)
+}
+
+/// Build the planned `NodeRecord`s: every paired peer record plus every
+/// `nodes.commissionedNodes` entry, the peer record winning where both exist. A
+/// node only in the latter was probably removed in matterjs-server since, but
+/// planning it costs one unavailable device where dropping it could lose one.
+/// No nodes at all is a fabric with zero commissioned nodes — legal, not an
+/// error. Sorted by `node_id` ascending for deterministic reports and files.
+pub fn plan_nodes(db: &JsDb, root_public_key: &[u8]) -> Result<Vec<NodePlan>, ConvertError> {
+    let mut found = imported_nodes(db)?;
+    for peer in read_peers(db).paired {
+        let facts = found.entry(peer.node_id).or_default();
+        // Dates and addresses are informational, so an odd one never blocks.
+        let ms = |field: &str| peer.commissioning.get(field).and_then(|v| decode::as_u64(v).ok());
+        facts.date_ms = ms("commissionedAt").or(ms("discoveredAt")).or(facts.date_ms);
+        let addresses: Vec<String> = peer
+            .commissioning
+            .get("addresses")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|a| decode::as_str(a.get("ip")?).ok().map(ip_of))
+            .collect();
+        if !addresses.is_empty() {
+            facts.addresses = addresses;
+        }
+    }
+
+    let index_by_node = fabric_index_by_node_id(db, root_public_key);
+
+    let mut plans = Vec::with_capacity(found.len());
+    for (node_id, NodeFacts { date_ms, addresses }) in found {
+        let date = match date_ms {
+            Some(ms) => format_node_date(UNIX_EPOCH + Duration::from_millis(ms)),
+            None => format_node_date(SystemTime::now()),
         };
 
         let (device_fabric_index, fabric_index) = match index_by_node.get(&node_id) {
@@ -344,7 +494,6 @@ pub fn plan_nodes(db: &JsDb, root_public_key: &[u8]) -> Result<Vec<NodePlan>, Co
         });
     }
 
-    plans.sort_by_key(|p| p.record.node_id);
     Ok(plans)
 }
 

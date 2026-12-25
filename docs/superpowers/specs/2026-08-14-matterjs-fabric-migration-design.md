@@ -107,6 +107,18 @@ From `.data.credentials.fabric` (equivalently `.data.fabrics.fabrics[0]`):
 `fabricId`, `nodeId`, `rootVendorId`, `identityProtectionKey`,
 `operationalIdentityProtectionKey`, `operationalId`, `label`.
 
+**Corrected 2026-12-25, after creating stores with the published npm packages:**
+the reference install was imported from the python server, and only such stores
+have `credentials` and a filled `nodes.commissionedNodes`. matterjs-server's own
+stores have just `fabrics.fabrics` and, per device,
+`nodes.<peer>.endpoints.0.commissioning` (`peerAddress.nodeId`, `addresses`,
+`commissionedAt`). Those are also what an imported store runs on, and from 1.5 on
+the imported copies are no longer updated, so the tool prefers the native records
+and only adds what `commissionedNodes` has on top. Self-check 6, node coverage,
+fails when a device in the store is not in the plan. Fabrics created by
+matterjs-server 1.1.1 or older are refused: their root's subject key identifier is
+SHA-256 based, and rs-matter can only issue NOCs that refer to a SHA-1 one.
+
 From `.data.certificates`: `rootKeyPair.privateKey`, `rootCertBytes`.
 
 From `.data.nodes.commissionedNodes` — a serialised `Map`, i.e. an array of

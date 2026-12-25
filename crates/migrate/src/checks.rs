@@ -1,9 +1,11 @@
-//! The five offline self-checks (spec, "Self-checks"). All run in both modes;
+//! The five offline self-checks (spec, "Self-checks") plus node coverage, which
+//! compares the plan with the whole store. All run in both modes;
 //! any failure aborts before the first write. Checks 1-3 are what make booting
 //! the migrated server against live devices a low-risk cutover step instead of
 //! an experiment.
 
-use crate::convert::{FabricIndexSource, NodePlan, SourceFabric};
+use crate::convert::{read_peers, visible_node_ids, FabricIndexSource, NodePlan, SourceFabric};
+use crate::jsdb::JsDb;
 use matter_rs_controller::storage::{ConfigData, ServerIdentity};
 use matter_rs_stack::migration::{derive_operational_ipk, verify_identity};
 
@@ -145,7 +147,38 @@ fn check_fabric_index_sanity(nodes: &[NodePlan]) -> CheckOutcome {
     outcome("fabric-index-sanity", passed, detail)
 }
 
-/// Run every self-check, in spec order. Always all five, even after an early
+/// Check 6: no paired device is left behind. Every node id the store ties to
+/// our fabric must be planned, and every paired peer record must have led to a
+/// node id. Without this, a store layout the tool does not fully understand
+/// loses devices while everything else reports ok.
+pub fn check_node_coverage(db: &JsDb, root_public_key: &[u8], nodes: &[NodePlan]) -> CheckOutcome {
+    let peers = read_peers(db);
+    let visible = visible_node_ids(db, root_public_key);
+    let mut problems: Vec<String> = visible
+        .iter()
+        .filter(|(id, _)| !nodes.iter().any(|n| n.record.node_id == **id))
+        .map(|(id, place)| format!("node {id} (in {place}) would NOT be migrated"))
+        .collect();
+    problems.extend(peers.unmappable);
+    let passed = problems.is_empty();
+    let mut detail = if !passed {
+        problems.join("; ")
+    } else if nodes.is_empty() {
+        "WARNING: no paired device found anywhere in the store".to_string()
+    } else {
+        format!("all {} paired device(s) found in the store are planned", visible.len())
+    };
+    if !peers.unpaired.is_empty() {
+        detail.push_str(&format!(
+            "; ignored {} record(s) without a node id, which matterjs-server does not list either: {}",
+            peers.unpaired.len(),
+            peers.unpaired.join(", ")
+        ));
+    }
+    outcome("node-coverage", passed, detail)
+}
+
+/// Run the spec's five self-checks, in spec order. Always all five, even after an early
 /// failure — the report is meant to be read whole, not stopped at the first
 /// red line.
 pub fn run_all(

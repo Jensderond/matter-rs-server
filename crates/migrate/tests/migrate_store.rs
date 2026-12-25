@@ -227,7 +227,7 @@ fn dry_run_checks_everything_and_writes_nothing() {
     let report = run(&Options { from: src.path().into(), to: to.clone(), write: false }).unwrap();
 
     assert!(report.ok(), "checks failed:\n{report}");
-    assert_eq!(report.checks.len(), 5);
+    assert_eq!(report.checks.len(), 6);
     assert_eq!(report.namespace, "server-1-fff1");
     assert!(report.wrote.is_none());
     assert!(!to.exists(), "dry run created the destination");
@@ -423,4 +423,214 @@ fn a_wrong_ipk_choice_fails_check_3_and_writes_nothing() {
     assert!(!ipk.passed, "{report}");
     assert!(report.wrote.is_none());
     assert!(!to.exists(), "failed checks must abort before the first write");
+}
+
+// ---- matterjs-server's own layout (never imported from the python server) ----
+//
+// Shapes taken from stores written by the published npm packages 1.4.0, 1.5.0
+// and 1.6.2 with virtual devices, rebuilt here with a generated CA.
+
+/// Which layout a store of this age has. All of them keep the fabric in
+/// `fabrics.fabrics` and one record per device under `nodes.<peer>`.
+#[derive(Clone, Copy, PartialEq)]
+enum Layout {
+    /// 1.0-1.5: an empty `commissionedNodes`, never filled.
+    EmptyCommissionedNodes,
+    /// 1.6: no `nodes` context at all.
+    PeersOnly,
+    /// Imported by <=1.4, then run on >=1.5: `credentials` and
+    /// `commissionedNodes` are left behind as they were.
+    ImportedThenUpdated,
+}
+
+/// `nodes.<name>.endpoints.0.commissioning` and the device's fabric table.
+fn peer(f: &Fixture, name: &str, node_id: u64, ip: &str) -> Vec<(String, Value)> {
+    vec![
+        (format!("nodes.{name}.endpoints.0.commissioning"), json!({
+            "peerAddress": {"fabricIndex": 1, "nodeId": bigint(node_id)},
+            "addresses": [{"type": "udp", "ip": ip, "port": 5540}],
+            "discoveredAt": 1_699_000_000_000u64,
+            "commissionedAt": 1_700_000_000_000u64,
+            "fabricIndexOnPeer": 2,
+        })),
+        (format!("nodes.{name}.endpoints.0.62"), json!({"1": [{
+            "rootPublicKey": bytes(&f.root_public_key), "vendorId": 65521, "fabricId": bigint(1),
+            "nodeId": bigint(node_id), "label": "Thuis", "fabricIndex": 2,
+        }]})),
+    ]
+}
+
+/// Write one WAL namespace that is all snapshot.
+fn write_namespace(dir: &Path, contexts: Vec<(String, Value)>) {
+    std::fs::create_dir_all(dir.join("wal")).unwrap();
+    std::fs::write(dir.join("driver.json"), br#"{"kind":"wal","type":"kv"}"#).unwrap();
+    let data: serde_json::Map<String, Value> = contexts.into_iter().collect();
+    let snapshot = json!({"commitId": {"segment": 1, "offset": 0}, "ts": 0, "data": data});
+    std::fs::write(dir.join("snapshot.json.gz"), gz(snapshot.to_string().as_bytes())).unwrap();
+}
+
+/// Devices 1 and 3 are paired, 2 was removed, and node ids up to `next` were
+/// handed out. `extra` is appended last, so it can replace a context.
+fn build_native(root: &Path, layout: Layout, next: u64, extra: impl Fn(&Fixture) -> Vec<(String, Value)>) {
+    let (ca_private_key, rcac_tlv) = generate_ca_without_fabric_id().unwrap();
+    let minted =
+        identity_from_preserved_ca(&ca_private_key, &rcac_tlv, 1, 0xFFF1, 112233, &EPOCH_KEY).unwrap();
+    let f = Fixture {
+        root_public_key: rcac_public_key(&rcac_tlv).unwrap(),
+        compressed_fabric_id: minted.compressed_fabric_id,
+        ca_private_key,
+        rcac_tlv,
+    };
+    let undefined = Value::String("{\"__object__\":\"Undefined\"}".to_string());
+    let mut fabric = fabric_field(&f, "Thuis");
+    fabric["fabricIndex"] = json!(1);
+    fabric["rootCert"] = bytes(&f.rcac_tlv);
+    fabric["intermediateCACert"] = undefined.clone();
+
+    let mut contexts = vec![
+        ("fabrics".to_string(), json!({"fabrics": [fabric], "nextFabricIndex": 2})),
+        ("certificates".to_string(), json!({
+            "rootKeyPair": {"privateKey": bytes(&f.ca_private_key), "publicKey": bytes(&f.root_public_key)},
+            "rootCertBytes": bytes(&f.rcac_tlv),
+        })),
+    ];
+    contexts.extend(peer(&f, "peer1", 1, "fe80::1%eth0"));
+    contexts.extend(peer(&f, "peer3", 3, "fe80::3%eth0"));
+    // What a failed pairing leaves behind: found, but never given an address.
+    contexts.push(("nodes.peer4.endpoints.0.commissioning".to_string(), json!({
+        "peerAddress": undefined, "discoveredAt": 1_699_000_000_000u64, "discriminator": 3026,
+    })));
+    match layout {
+        Layout::PeersOnly => {}
+        Layout::EmptyCommissionedNodes => {
+            contexts.push(("nodes".to_string(), json!({"commissionedNodes": []})));
+        }
+        Layout::ImportedThenUpdated => {
+            contexts.push(("credentials".to_string(), json!({"fabric": fabric_field(&f, "old label")})));
+            // Knows node 1, still lists the removed node 2, misses node 3.
+            contexts.push(("nodes".to_string(), json!({"commissionedNodes": map_tag(vec![
+                commissioned_node(1, Some("192.0.2.1"), 1_600_000_000_000),
+                commissioned_node(2, None, 1_600_000_000_000),
+            ])})));
+        }
+    }
+    contexts.extend(extra(&f));
+    write_namespace(&root.join("server-1-fff1"), contexts);
+    write_namespace(&root.join("config"), vec![("values".to_string(), json!({"nextNodeId": next}))]);
+}
+
+#[test]
+fn stores_created_by_matterjs_server_itself_migrate() {
+    for layout in [Layout::EmptyCommissionedNodes, Layout::PeersOnly] {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let to = dst.path().join("matter-rs");
+        // Node 5 was paired and removed again: its id must not come back.
+        build_native(src.path(), layout, 6, |_| vec![]);
+        let before = dir_inventory(src.path());
+
+        let report = run(&Options { from: src.path().into(), to: to.clone(), write: true }).unwrap();
+        assert!(report.ok(), "{report}");
+        assert!(report.warnings.is_empty(), "{report}");
+        assert_eq!(dir_inventory(src.path()), before, "the source store was modified");
+
+        let storage = Storage::open(&to).unwrap();
+        matter_rs_stack::migration::verify_identity(&storage.load_identity().unwrap().unwrap()).unwrap();
+        let cfg = storage.load_config();
+        assert_eq!((cfg.fabric_label.as_str(), cfg.next_node_id), ("Thuis", 6));
+        let nodes = storage.load_nodes();
+        assert_eq!(nodes.iter().map(|n| n.node_id).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(nodes[1].addresses, vec!["fe80::3%eth0".to_string()]);
+        assert!(nodes.iter().all(|n| n.device_fabric_index == 2));
+    }
+}
+
+/// The silent loss: every check passed, and node 3 was simply not there.
+#[test]
+fn an_imported_store_keeps_devices_paired_after_the_import() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    build_native(src.path(), Layout::ImportedThenUpdated, 4, |_| vec![]);
+
+    let report = run(&Options { from: src.path().into(), to: dst.path().join("x"), write: false }).unwrap();
+    assert!(report.ok(), "{report}");
+    assert_eq!(report.nodes.iter().map(|n| n.0).collect::<Vec<_>>(), vec![1, 2, 3]);
+    assert_eq!(report.fabric_label, "Thuis", "credentials.fabric is a stale copy");
+    // Node 2 may be a removed device, so it is migrated but pointed out.
+    assert!(report.warnings.iter().any(|w| w.contains("node(s) 2 are only")), "{report}");
+}
+
+#[test]
+fn a_device_that_cannot_be_planned_fails_the_run_and_writes_nothing() {
+    type Extra = fn(&Fixture) -> Vec<(String, Value)>;
+    let cases: [(Extra, &str); 3] = [
+        // Paired on another fabric index than the controller's.
+        (|_| vec![("nodes.peer7.endpoints.0.commissioning".to_string(), json!({
+            "peerAddress": {"fabricIndex": 9, "nodeId": bigint(77)}}))], "node 77"),
+        // Paired, but the address is not in a form we know.
+        (|_| vec![("nodes.peer7.endpoints.0.commissioning".to_string(), json!({
+            "peerAddress": "@1:77"}))], "peer7"),
+        // On our fabric according to its own fabric table, but no address.
+        (|f| peer(f, "peer7", 77, "").into_iter().skip(1).collect(), "node 77"),
+    ];
+    for (extra, named) in cases {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let to = dst.path().join("matter-rs");
+        build_native(src.path(), Layout::PeersOnly, 4, extra);
+
+        let report = run(&Options { from: src.path().into(), to: to.clone(), write: true }).unwrap();
+        assert!(!report.ok(), "{report}");
+        let coverage = report.checks.iter().find(|c| c.name == "node-coverage").unwrap();
+        assert!(!coverage.passed && coverage.detail.contains(named), "{}", coverage.detail);
+        assert!(report.wrote.is_none() && !to.exists(), "wrote despite a device it cannot migrate");
+    }
+}
+
+#[test]
+fn a_store_without_devices_says_so_loudly() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    build_native(src.path(), Layout::PeersOnly, 4, |_| {
+        let gone = |name: &str, ctx: &str| (format!("nodes.{name}.endpoints.0.{ctx}"), json!({}));
+        vec![gone("peer1", "commissioning"), gone("peer1", "62"), gone("peer3", "commissioning"), gone("peer3", "62")]
+    });
+    let report = run(&Options { from: src.path().into(), to: dst.path().join("x"), write: false }).unwrap();
+    let text = report.to_string();
+    assert!(text.contains("nodes: NONE") && text.contains("WARNING: this store holds no paired devices"), "{text}");
+}
+
+/// A root made by matterjs-server 1.0.0 (SHA-256 key identifier). Generated in
+/// a throwaway container for this test; it has never controlled a real device.
+const OLD_ROOT_KEY: &str = "554b8cb84d6e254cdfb21bdf83d2b865e7287579b1d7b169be74db69751c00e4";
+const OLD_ROOT_CERT: &str =
+    "1530010100240201370324140018260472f7df302605f22d8d45370624140018240701240801300941048e2b71\
+     b17fb1be84c361dc4909e0eb3e30e9c8f17e3734597ad9713cf31e85bcf8ea137bd630ff37ddcfce18770b2e36\
+     d8fb88f0b302ee0e6f946722c77abf3d370a3501290118240260300414d4b8eaf8cc753d67b95c2a7337be4501\
+     588cbe18300514d4b8eaf8cc753d67b95c2a7337be4501588cbe1818300b404178864df2c56cf5ab61d2eb8847\
+     b9ea327a58d9fb934eaaeac91e88a1b8541e966b4c51c7e6862ffd2f3fba9484f785cddefda20439a86bfcd918\
+     1e1bbad53f18";
+
+#[test]
+fn a_root_from_matterjs_server_1_1_or_older_is_refused_with_the_reason() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let to = dst.path().join("matter-rs");
+    build_native(src.path(), Layout::EmptyCommissionedNodes, 4, |f| {
+        let rcac = hex::decode(OLD_ROOT_CERT).unwrap();
+        let mut fabric = fabric_field(f, "Thuis");
+        fabric["fabricIndex"] = json!(1);
+        fabric["rootCert"] = bytes(&rcac);
+        vec![
+            ("fabrics".to_string(), json!({"fabrics": [fabric]})),
+            ("certificates".to_string(), json!({
+                "rootKeyPair": {"privateKey": bytes(&hex::decode(OLD_ROOT_KEY).unwrap())},
+                "rootCertBytes": bytes(&rcac),
+            })),
+        ]
+    });
+    let err = run(&Options { from: src.path().into(), to: to.clone(), write: true }).unwrap_err().to_string();
+    assert!(err.contains("1.1.1 or older"), "{err}");
+    assert!(!err.contains(OLD_ROOT_KEY));
+    assert!(!to.exists());
 }

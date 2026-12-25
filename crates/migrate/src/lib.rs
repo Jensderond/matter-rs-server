@@ -47,6 +47,8 @@ pub struct Report {
     pub nodes: Vec<(u64, u8, FabricIndexSource)>, // (node id, resolved index, how)
     pub checks: Vec<CheckOutcome>,
     pub rcac_serial_note: Option<String>,
+    /// Not failures, but the operator has to read them.
+    pub warnings: Vec<String>,
     pub ignored_python_leftovers: Vec<String>,
     pub wrote: Option<PathBuf>, // Some(to) only after a successful --write
 }
@@ -71,7 +73,7 @@ impl std::fmt::Display for Report {
         writeln!(f, "next node id:         {}", self.next_node_id)?;
         writeln!(f)?;
         if self.nodes.is_empty() {
-            writeln!(f, "nodes: none")?;
+            writeln!(f, "nodes: NONE")?;
         } else {
             writeln!(f, "nodes:")?;
             for (id, index, how) in &self.nodes {
@@ -86,6 +88,10 @@ impl std::fmt::Display for Report {
         for c in &self.checks {
             let status = if c.passed { "ok" } else { "FAILED" };
             writeln!(f, "{status} {} — {}", c.name, c.detail)?;
+        }
+        for warning in &self.warnings {
+            writeln!(f)?;
+            writeln!(f, "WARNING: {warning}")?;
         }
         if let Some(note) = &self.rcac_serial_note {
             writeln!(f)?;
@@ -115,6 +121,12 @@ pub enum MigrateError {
     Convert(#[from] crate::convert::ConvertError),
     #[error("{0}")]
     Stack(String), // StackError flattened: "<kind>: <message>"
+    #[error(
+        "this fabric was created by matterjs-server 1.1.1 or older. Its root certificate has a key identifier \
+         that certificates issued by matter-rs-server would not match, so devices would reject the controller. \
+         It cannot be migrated yet, also not after updating matterjs-server; nothing was written"
+    )]
+    OldRootKeyIdentifier,
     #[error("--from and --to are the same directory")]
     SamePath,
     #[error("writing {path}: {source}")]
@@ -130,6 +142,18 @@ pub enum MigrateError {
 /// every call site.
 fn stack_err(e: StackError) -> MigrateError {
     MigrateError::Stack(format!("{:?}: {}", e.kind, e.message))
+}
+
+/// matter.js up to 0.17.3 (matterjs-server up to 1.1.1) made the root's subject
+/// key identifier from SHA-256; 0.17.5 (1.2.0) switched to the customary SHA-1,
+/// which is also what rs-matter puts in every NOC's authority key identifier.
+/// The two must be equal, and `identity_from_preserved_ca` checks its own work.
+fn identity_err(e: StackError) -> MigrateError {
+    if e.message.contains("InvalidAuthKey") {
+        MigrateError::OldRootKeyIdentifier
+    } else {
+        stack_err(e)
+    }
 }
 
 fn is_lowercase_hex(c: char) -> bool {
@@ -170,6 +194,46 @@ fn scan_python_leftovers(from: &Path) -> Vec<String> {
     found
 }
 
+/// The next node id matterjs-server itself would use. `Ok(None)` when the store
+/// has no `config` namespace; `Err` says why an existing one was not used.
+fn source_next_node_id(from: &Path) -> Result<Option<u64>, String> {
+    let dir = from.join("config");
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let config = JsDb::open_namespace(&dir).map_err(|e| e.to_string())?;
+    crate::convert::source_next_node_id(&config)
+        .map(Some)
+        .ok_or_else(|| format!("{} holds no usable nextNodeId", dir.display()))
+}
+
+/// What the operator should know about the node list, beyond the checks.
+fn node_warnings(db: &JsDb, nodes: &[crate::convert::NodePlan]) -> Vec<String> {
+    if nodes.is_empty() {
+        return vec![
+            "this store holds no paired devices, so there is nothing to migrate but the fabric itself. \
+             If matterjs-server shows devices, --from is not the store it uses: do not continue."
+                .to_string(),
+        ];
+    }
+    let peers = crate::convert::read_peers(db).paired;
+    let only_imported: Vec<String> = nodes
+        .iter()
+        .map(|n| n.record.node_id)
+        .filter(|id| !peers.is_empty() && !peers.iter().any(|p| p.node_id == *id))
+        .map(|id| id.to_string())
+        .collect();
+    if only_imported.is_empty() {
+        return Vec::new();
+    }
+    vec![format!(
+        "node(s) {} are only in the list imported from the python server, not among the devices \
+         matterjs-server uses now. You probably removed them; they are migrated anyway and will stay \
+         unavailable. Remove them in Home Assistant if you no longer have them.",
+        only_imported.join(", ")
+    )]
+}
+
 /// The whole tool, read-only up to (and including, on a check failure or a
 /// dry run) the point where a `Report` is built. See the design's "run()
 /// flow" for the exact step order this follows.
@@ -201,14 +265,24 @@ pub fn run(opts: &Options) -> Result<Report, MigrateError> {
         source.controller_node_id,
         &source.ipk_epoch_key,
     )
-    .map_err(stack_err)?;
+    .map_err(identity_err)?;
 
     // Step 6: the planned nodes and target config.
     let nodes = crate::convert::plan_nodes(&db, &root_public_key)?;
-    let config = crate::convert::config_from(&source, &nodes);
+    let mut config = crate::convert::config_from(&source, &nodes);
+    let mut warnings = node_warnings(&db, &nodes);
+    // Home Assistant may still know a removed device by its node id, so
+    // continue matterjs-server's own numbering instead of reusing one.
+    match source_next_node_id(&opts.from) {
+        Ok(next) => config.next_node_id = config.next_node_id.max(next.unwrap_or(0)),
+        Err(reason) => warnings.push(format!(
+            "could not read matterjs-server's next node id, continuing after the highest one in use: {reason}"
+        )),
+    }
 
-    // Step 7: the five self-checks, always all five.
-    let outcomes = checks::run_all(&identity, &source, &config, &nodes);
+    // Step 7: the self-checks, always all of them.
+    let mut outcomes = checks::run_all(&identity, &source, &config, &nodes);
+    outcomes.push(checks::check_node_coverage(&db, &root_public_key, &nodes));
     let all_passed = outcomes.iter().all(|c| c.passed);
 
     // Step 8: the RCAC-serial note, verbatim, when the serial is not
@@ -238,6 +312,7 @@ pub fn run(opts: &Options) -> Result<Report, MigrateError> {
         nodes: node_rows,
         checks: outcomes,
         rcac_serial_note,
+        warnings,
         ignored_python_leftovers,
         wrote: None,
     };
