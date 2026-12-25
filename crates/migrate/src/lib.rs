@@ -248,13 +248,30 @@ pub fn run(opts: &Options) -> Result<Report, MigrateError> {
         return Ok(report);
     }
 
-    // Step 11: `--write`, all checks passed. `create_identity` first — its
-    // refusal to overwrite an existing server.json is the only overwrite
-    // guard we have or need.
+    // Step 11: `--write`, all checks passed. server.json is the commit marker:
+    // it must be absent now and is written last, so an interrupted run leaves
+    // no bootable partial store and can simply be rerun.
+    let server_json = opts.to.join("server.json");
+    let exists = server_json
+        .try_exists()
+        .map_err(|source| MigrateError::Write { path: server_json.clone(), source })?;
+    if exists {
+        return Err(MigrateError::Write {
+            path: server_json,
+            source: io::Error::new(io::ErrorKind::AlreadyExists, "refusing to overwrite an existing fabric"),
+        });
+    }
     let storage = Storage::open(&opts.to).map_err(|source| MigrateError::Write { path: opts.to.clone(), source })?;
-    storage
-        .create_identity(&identity)
-        .map_err(|source| MigrateError::Write { path: opts.to.join("server.json"), source })?;
+    // Node files an interrupted run left behind that this run does not plan
+    // (the source changed in between) are not part of this fabric.
+    for stale in storage.load_nodes() {
+        if !nodes.iter().any(|plan| plan.record.node_id == stale.node_id) {
+            storage.delete_node(stale.node_id).map_err(|source| MigrateError::Write {
+                path: opts.to.join("nodes").join(format!("{}.json", stale.node_id)),
+                source,
+            })?;
+        }
+    }
     storage
         .save_config(&config)
         .map_err(|source| MigrateError::Write { path: opts.to.join("config.json"), source })?;
@@ -278,7 +295,10 @@ pub fn run(opts: &Options) -> Result<Report, MigrateError> {
         });
     }
 
-    // Step 12.
+    // Step 12: commit. `create_identity` still refuses to clobber.
+    storage
+        .create_identity(&identity)
+        .map_err(|source| MigrateError::Write { path: server_json, source })?;
     report.wrote = Some(opts.to.clone());
     Ok(report)
 }

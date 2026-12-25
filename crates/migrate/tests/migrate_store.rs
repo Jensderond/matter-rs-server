@@ -339,6 +339,42 @@ fn a_second_write_refuses_to_overwrite_the_new_fabric() {
 }
 
 #[test]
+fn an_interrupted_write_leaves_no_identity_and_can_be_rerun() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let to = dst.path().join("matter-rs");
+    build_fixture(src.path());
+    let opts = Options { from: src.path().into(), to: to.clone(), write: true };
+
+    // A directory where the last node file goes stops the run partway through.
+    let obstacle = to.join("nodes/23.json");
+    std::fs::create_dir_all(&obstacle).unwrap();
+    let err = run(&opts).unwrap_err();
+    assert!(err.to_string().contains("23.json"), "{err}");
+    assert!(to.join("config.json").exists() && to.join("nodes/10.json").exists());
+    assert!(!to.join("server.json").exists(), "a partial store must not be bootable");
+
+    // Leftover of a node the source no longer lists.
+    std::fs::remove_dir(&obstacle).unwrap();
+    let mut stale = Storage::open(&to).unwrap().load_nodes().remove(0);
+    stale.node_id = 99;
+    Storage::open(&to).unwrap().save_node(&stale).unwrap();
+
+    let report = run(&opts).unwrap();
+    assert_eq!(report.wrote.as_deref(), Some(to.as_path()));
+    let storage = Storage::open(&to).unwrap();
+    assert!(storage.load_identity().unwrap().is_some());
+    let ids: Vec<u64> = storage.load_nodes().iter().map(|n| n.node_id).collect();
+    assert_eq!(ids, vec![10, 12, 21, 22, 23]);
+    #[cfg(unix)]
+    for name in ["server.json", "config.json"] {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(to.join(name)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{name}");
+    }
+}
+
+#[test]
 fn a_corrupt_wal_aborts_before_anything_is_written() {
     let src = tempfile::tempdir().unwrap();
     let dst = tempfile::tempdir().unwrap();
