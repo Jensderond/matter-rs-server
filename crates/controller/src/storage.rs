@@ -216,8 +216,7 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
 /// The pid alone is not enough. Two tasks writing config.json at the same time
 /// (two WS connections: HA plus a debug client, or a reconnect while the old
 /// connection still drains) would open the same `.config.json.tmp-<pid>` with
-/// `truncate(true)`, interleave their `to_writer_pretty` output — unbuffered,
-/// many small writes straight onto a `&File` — and both rename. The survivor can
+/// `truncate(true)`, overwrite each other's output and both rename. The survivor can
 /// be invalid JSON, which `load_config` then *silently* reads back as
 /// `ConfigData::default()`: no fabric label, no WiFi/Thread credentials, and a
 /// reset `next_node_id`, with one `warn!` as the only trace.
@@ -237,10 +236,13 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T, secret: bool) -> io::
             format!("{path:?} has no parent directory or file name to write atomically"),
         ));
     };
+    // Serialized up front, for one write: `to_writer_pretty` on a bare `File` does a
+    // syscall per token, thousands for a node, on every attribute report.
+    let json = serde_json::to_vec_pretty(value)?;
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(
         ".{}.tmp-{}-{seq}", name.to_string_lossy(), std::process::id()));
-    let result = write_tmp_then_rename(&tmp, path, value, secret);
+    let result = write_tmp_then_rename(&tmp, path, &json, secret);
     if result.is_err() {
         // Without this a read-only or full disk leaves one `.name.tmp-pid-seq`
         // behind per attempt, forever, next to the file it failed to replace.
@@ -249,16 +251,15 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T, secret: bool) -> io::
     result
 }
 
-fn write_tmp_then_rename<T: Serialize>(
-    tmp: &Path, path: &Path, value: &T, secret: bool,
-) -> io::Result<()> {
+fn write_tmp_then_rename(tmp: &Path, path: &Path, json: &[u8], secret: bool) -> io::Result<()> {
+    use std::io::Write;
     {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
         if secret { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
-        let file = opts.open(tmp)?;
-        serde_json::to_writer_pretty(&file, value)?;
+        let mut file = opts.open(tmp)?;
+        file.write_all(json)?;
         file.sync_all()?;
     }
     #[cfg(unix)]
@@ -475,9 +476,8 @@ mod tests {
     }
 
     /// Every writer needs its OWN temp path. Sharing `.config.json.tmp-<pid>`
-    /// means two threads both open it with `truncate(true)`, interleave their
-    /// unbuffered `to_writer_pretty` output, and both rename — so the file that
-    /// survives can be invalid JSON, which `load_config` then *silently* answers
+    /// means two threads both open it with `truncate(true)`, overwrite each other's
+    /// output, and both rename — so the file that survives can be invalid JSON, which `load_config` then *silently* answers
     /// as `ConfigData::default()`: no credentials, no fabric label, reset
     /// `next_node_id`. Threads rather than tasks because threads are the shape
     /// that collides.
@@ -512,12 +512,16 @@ mod tests {
     #[test]
     fn a_failed_atomic_write_removes_its_temp_file() {
         let d = tmp();
-        // serde_json rejects a non-string map key, and it does so *after* the
-        // temp file exists — exactly the path that used to leak it.
-        let unserializable: BTreeMap<(u8, u8), u8> = [((1, 2), 3)].into_iter().collect();
+        // A directory in the target's place fails the rename, so *after* the temp
+        // file exists — exactly the path that used to leak it.
         let path = d.path().join("bad.json");
-        assert!(write_json_atomic(&path, &unserializable, false).is_err());
-        assert!(!path.exists());
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_json_atomic(&path, &1, false).is_err());
+        assert!(path.is_dir());
+        // serde_json rejects a non-string map key, before there is a temp file.
+        let unserializable: BTreeMap<(u8, u8), u8> = [((1, 2), 3)].into_iter().collect();
+        assert!(write_json_atomic(&d.path().join("worse.json"), &unserializable, false).is_err());
+        assert!(!d.path().join("worse.json").exists());
         let litter: Vec<String> = std::fs::read_dir(d.path()).unwrap().flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n.contains(".tmp-"))
