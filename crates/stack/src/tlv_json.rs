@@ -276,26 +276,47 @@ pub fn write_json<W: TLVWrite>(w: &mut W, tag: &TLVTag, v: &Value, hint: Option<
 
 pub fn write_json_named<W: TLVWrite>(w: &mut W, tag: &TLVTag, obj: &Map<String, Value>,
                                      fields: &[Field], cluster: &'static Cluster) -> Result<(), Error> {
-    emit_struct(w, tag, obj, |key| {
+    emit_struct(w, tag, obj, |key, v| {
         // Unknown key -> Err, which Task 15 reports as InvalidArguments.
         let f = fields.iter().find(|f| f.name.eq_ignore_ascii_case(key)).ok_or_else(invalid)?;
+        if omits_null(f, v)? {
+            return Ok(None);
+        }
         let ctx = u8::try_from(f.code).map_err(|_| invalid())?;
-        Ok((ctx, Some(TypeHint { ty: f.ty, is_list: f.is_list, cluster: Some(cluster) })))
+        Ok(Some((ctx, Some(TypeHint { ty: f.ty, is_list: f.is_list, cluster: Some(cluster) }))))
     })
 }
 
+/// Whether `v` is a null that stands for "field absent".
+///
+/// HA serializes unset optional fields as null instead of leaving them out, and
+/// devices reject a TLV Null there. Same three outcomes as Node: an optional
+/// non-nullable null is dropped (`convertCommandDataToMatter` and
+/// `convertWebSocketTagBasedToMatter` in Converters.ts), a nullable one is sent
+/// as TLV Null, and a mandatory non-nullable one is an error - Node's converter
+/// passes that through, and matter.js's `Invoke.Command` then fails it in
+/// `requestSchema.validate`. (matter.js encodes attribute writes unvalidated; the
+/// error is applied there too rather than sending a value nobody asked for.)
+fn omits_null(f: &Field, v: &Value) -> Result<bool, Error> {
+    if !v.is_null() || f.nullable {
+        return Ok(false);
+    }
+    if f.optional { Ok(true) } else { Err(invalid()) }
+}
+
 /// The one place struct members get emitted: `resolve` maps a JSON key onto its
-/// context tag plus whatever `gen` knows about that slot.
+/// context tag plus whatever `gen` knows about that slot, or `None` to leave the
+/// member out.
 fn emit_struct<'h, W, R>(w: &mut W, tag: &TLVTag, obj: &Map<String, Value>, mut resolve: R)
                          -> Result<(), Error>
 where
     W: TLVWrite,
-    R: FnMut(&str) -> Result<(u8, Option<TypeHint<'h>>), Error>,
+    R: FnMut(&str, &Value) -> Result<Option<(u8, Option<TypeHint<'h>>)>, Error>,
 {
     // BTreeMap: TLV struct members are canonically ordered by ascending tag.
     let mut sorted: BTreeMap<u8, (Option<TypeHint<'h>>, &Value)> = BTreeMap::new();
     for (key, v) in obj {
-        let (ctx, hint) = resolve(key)?;
+        let Some((ctx, hint)) = resolve(key, v)? else { continue };
         // Distinct keys can resolve to one tag ("1"/"01"/"+1", or "level"/"Level"
         // case-insensitively). Silently keeping the last would drop a member the
         // caller asked for, and an *unknown* key is already an error.
@@ -312,7 +333,7 @@ where
 
 fn write_hinted<W: TLVWrite>(w: &mut W, tag: &TLVTag, v: &Value, h: &TypeHint<'_>) -> Result<(), Error> {
     if v.is_null() {
-        return w.null(tag); // `gen` doesn't track nullability; trust the caller
+        return w.null(tag); // struct members were vetted by `omits_null`
     }
     match base_type(h.ty) {
         Some(base) => write_base(w, tag, v, base),
@@ -393,13 +414,16 @@ fn write_heuristic<W: TLVWrite>(w: &mut W, tag: &TLVTag, v: &Value) -> Result<()
 fn write_tag_based_struct<W: TLVWrite>(w: &mut W, tag: &TLVTag, obj: &Map<String, Value>,
                                        nested: Option<(&[Field], &'static Cluster)>)
                                        -> Result<(), Error> {
-    emit_struct(w, tag, obj, |key| {
+    emit_struct(w, tag, obj, |key, v| {
         let ctx: u8 = key.parse().map_err(|_| invalid())?;
-        let hint = nested.and_then(|(fields, cluster)| {
-            fields.iter().find(|f| f.code == ctx as u32)
-                .map(|f| TypeHint { ty: f.ty, is_list: f.is_list, cluster: Some(cluster) })
+        let field = nested.and_then(|(fields, cluster)| {
+            fields.iter().find(|f| f.code == ctx as u32).map(|f| (f, cluster))
         });
-        Ok((ctx, hint))
+        let Some((f, cluster)) = field else { return Ok(Some((ctx, None))) };
+        if omits_null(f, v)? {
+            return Ok(None);
+        }
+        Ok(Some((ctx, Some(TypeHint { ty: f.ty, is_list: f.is_list, cluster: Some(cluster) }))))
     })
 }
 
@@ -657,6 +681,48 @@ mod tests {
         assert_eq!(back["1"], serde_json::Value::Null);
         // Whole object, so a stray extra member can't slip through.
         assert_eq!(back, json!({"0": 100, "1": null, "2": 0, "3": 0}));
+    }
+
+    /// Encode a command payload the way `invoke` does, for `cluster`'s `input` struct.
+    fn write_named(cluster: u32, input: &str, payload: Value) -> Result<Vec<u8>, Error> {
+        let cluster = matter_rs_gen::cluster(cluster).unwrap();
+        let input = cluster.find_struct(input).unwrap();
+        let mut buf = [0u8; 128];
+        let mut wb = WriteBuf::new(&mut buf);
+        write_json_named(&mut wb, &TLVTag::Anonymous, payload.as_object().unwrap(), input.fields, cluster)?;
+        Ok(wb.as_slice().to_vec())
+    }
+
+    #[test]
+    fn null_is_omitted_sent_or_rejected_by_field_kind() {
+        let back = |bytes: Vec<u8>| tlv_to_json(&TLVElement::new(&bytes)).unwrap();
+        // optional, not nullable: left out.
+        assert_eq!(back(write_named(257, "LockDoorRequest", json!({"PINCode": null})).unwrap()), json!({}));
+        // optional and nullable: TLV Null; targetLevel is only optional.
+        let open = json!({"openDuration": null, "targetLevel": null});
+        assert_eq!(back(write_named(129, "OpenRequest", open).unwrap()), json!({"0": null}));
+        // mandatory, not nullable: an error, as in matter.js's schema validation.
+        assert!(write_named(8, "MoveToLevelRequest", json!({"level": null})).is_err());
+        // A dropped null is absent, so it cannot collide with a real value.
+        let both = json!({"PINCode": null, "pinCode": "3q0="});
+        assert_eq!(back(write_named(257, "LockDoorRequest", both).unwrap()), json!({"0": "3q0="}));
+    }
+
+    #[test]
+    fn null_rules_apply_to_nested_structs_by_name_and_by_tag() {
+        // Thermostat.presets (513/80): PresetStruct presetHandle=0 (nullable),
+        // presetScenario=1 (mandatory), coolingSetpoint=3 (optional).
+        let cluster = matter_rs_gen::cluster(513).unwrap();
+        assert_eq!(cluster.attr(80).unwrap().ty, "PresetStruct");
+        let presets = Some(TypeHint { ty: "PresetStruct", is_list: true, cluster: Some(cluster) });
+        for preset in [
+            json!([{"presetHandle": null, "presetScenario": 1, "coolingSetpoint": null}]),
+            json!([{"0": null, "1": 1, "3": null}]),
+        ] {
+            let bytes = write(&preset, presets).unwrap();
+            assert_eq!(tlv_to_json(&TLVElement::new(&bytes)).unwrap(), json!([{"0": null, "1": 1}]));
+        }
+        assert!(write(&json!([{"1": null}]), presets).is_err());
     }
 
     #[test]

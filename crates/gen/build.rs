@@ -12,8 +12,18 @@ struct Cluster {
     code: u64,
     attrs: Vec<(u64, String, String, bool)>,      // code, name, ty, is_list
     cmds: Vec<(u64, String, Option<String>, Option<String>, bool)>, // code, name, input, output, timed
-    structs: Vec<(String, Vec<(u64, String, String, bool)>)>,
-    events: Vec<(u64, String, Vec<(u64, String, String, bool)>)>,
+    structs: Vec<(String, Vec<Field>)>,
+    events: Vec<(u64, String, Vec<Field>)>,
+}
+
+/// One "[qualifiers] type name[] = code;" declaration.
+struct Field {
+    code: u64,
+    name: String,
+    ty: String,
+    is_list: bool,
+    optional: bool,
+    nullable: bool,
 }
 
 fn main() {
@@ -27,17 +37,21 @@ fn main() {
 }
 
 /// "int8u level = 0;" / "optional nullable CharString<32> foo = 1;" /
-/// "DeviceTypeStruct deviceTypeList[] = 0;" -> (code, name, ty, is_list)
-fn parse_field(line: &str) -> Option<(u64, String, String, bool)> {
+/// "DeviceTypeStruct deviceTypeList[] = 0;" -> Field
+fn parse_field(line: &str) -> Option<Field> {
     let line = line.trim().trim_end_matches(';');
     let (decl, code) = line.rsplit_once('=')?;
     let code: u64 = code.trim().parse().ok()?;
     let mut toks: Vec<&str> = decl.split_whitespace().collect();
-    // strip qualifiers from the front. NB: "fabric_idx" is a *type* (the
+    let (mut optional, mut nullable) = (false, false);
+    // strip qualifiers from the front, keeping the two the encoder needs to
+    // decide what a JSON null means. NB: "fabric_idx" is a *type* (the
     // Fabric Index data type), not a qualifier -- it must not be stripped,
     // or fields like "optional fabric_idx fabricIndex = 1;" lose their type
     // token and get dropped (toks.len() < 2 below).
-    while matches!(toks.first().copied(), Some("optional" | "nullable" | "readonly" | "fabric_sensitive")) {
+    while let Some(q @ ("optional" | "nullable" | "readonly" | "fabric_sensitive")) = toks.first().copied() {
+        optional |= q == "optional";
+        nullable |= q == "nullable";
         toks.remove(0);
     }
     if toks.len() < 2 { return None; }
@@ -47,7 +61,7 @@ fn parse_field(line: &str) -> Option<(u64, String, String, bool)> {
     let name = name_tok.trim_end_matches("[]").to_string();
     // "octet_string<32>" -> "octet_string"
     let ty = ty_tok.split('<').next().unwrap_or(ty_tok).to_string();
-    Some((code, name, ty, is_list))
+    Some(Field { code, name, ty, is_list, optional, nullable })
 }
 
 fn parse(src: &str) -> Vec<Cluster> {
@@ -55,7 +69,7 @@ fn parse(src: &str) -> Vec<Cluster> {
     let mut cur: Option<Cluster> = None;
     // (kind, name/code, fields) for the struct/event block being collected
     enum Block { Skip, Struct(String), Event(u64, String) }
-    let mut block: Option<(Block, Vec<(u64, String, String, bool)>)> = None;
+    let mut block: Option<(Block, Vec<Field>)> = None;
     let mut depth_in_block = 0i32;
 
     for raw in src.lines() {
@@ -137,7 +151,7 @@ fn parse(src: &str) -> Vec<Cluster> {
             // strip everything up to and including "attribute" and any "access(...)"
             let rest = line.split("attribute").nth(1).unwrap_or("");
             let rest = strip_access(rest);
-            if let Some(f) = parse_field(&rest) { c.attrs.push(f); }
+            if let Some(f) = parse_field(&rest) { c.attrs.push((f.code, f.name, f.ty, f.is_list)); }
             continue;
         }
         if let Some(pos) = words.iter().position(|w| *w == "command") {
@@ -191,9 +205,9 @@ fn parse_command(s: &str) -> Option<(String, Option<String>, Option<String>, u64
 fn render(clusters: &[Cluster]) -> String {
     let mut o = String::new();
     let esc = |s: &str| s.replace('"', "\\\"");
-    let fields = |o: &mut String, fs: &[(u64, String, String, bool)]| {
-        for (code, name, ty, is_list) in fs {
-            writeln!(o, "        Field {{ code: {code}, name: \"{}\", ty: \"{}\", is_list: {is_list} }},", esc(name), esc(ty)).unwrap();
+    let fields = |o: &mut String, fs: &[Field]| {
+        for Field { code, name, ty, is_list, optional, nullable } in fs {
+            writeln!(o, "        Field {{ code: {code}, name: \"{}\", ty: \"{}\", is_list: {is_list}, optional: {optional}, nullable: {nullable} }},", esc(name), esc(ty)).unwrap();
         }
     };
     writeln!(o, "static CLUSTERS: &[Cluster] = &[").unwrap();

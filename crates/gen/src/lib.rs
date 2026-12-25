@@ -19,7 +19,7 @@ pub struct Cmd { pub code: u32, pub name: &'static str, pub input: Option<&'stat
 #[derive(Debug)]
 pub struct Struct { pub name: &'static str, pub fields: &'static [Field] }
 #[derive(Debug)]
-pub struct Field { pub code: u32, pub name: &'static str, pub ty: &'static str, pub is_list: bool }
+pub struct Field { pub code: u32, pub name: &'static str, pub ty: &'static str, pub is_list: bool, pub optional: bool, pub nullable: bool }
 #[derive(Debug)]
 pub struct Event { pub code: u32, pub name: &'static str, pub fields: &'static [Field] }
 
@@ -80,6 +80,21 @@ mod tests {
         let level = input.fields.iter().find(|f| f.name == "level").unwrap();
         assert_eq!(level.code, 0);
         assert_eq!(level.ty, "int8u");
+    }
+
+    #[test]
+    fn fields_carry_optional_and_nullable() {
+        let field = |cl: u32, st: &str, name: &str| {
+            let s = cluster(cl).unwrap().find_struct(st).unwrap();
+            let f = s.fields.iter().find(|f| f.name == name).unwrap();
+            (f.optional, f.nullable)
+        };
+        assert_eq!(field(257, "LockDoorRequest", "PINCode"), (true, false));
+        assert_eq!(field(8, "MoveToLevelRequest", "transitionTime"), (false, true));
+        assert_eq!(field(129, "OpenRequest", "openDuration"), (true, true));
+        assert_eq!(field(8, "MoveToLevelRequest", "level"), (false, false));
+        // "nullable fabric_sensitive ...": a qualifier in between must not hide it.
+        assert_eq!(field(31, "AccessControlEntryStruct", "targets"), (false, true));
     }
 
     #[test]
