@@ -14,11 +14,11 @@
     "expect": [{"0": 3600, "1": 0, "2": "CET"}]
   },
   {
-    "name": "56/0 top-level epoch_us",
-    "why": "documents OUR pre-existing top-level Unix conversion: a known divergence from Node's wire (which stays Matter-epoch even at the top level), pending a maintainer ruling — see README Accepted parity gaps #7",
+    "name": "56/0 top-level epoch_us passes through raw",
+    "why": "Node's wire is Matter-epoch at the top level too (Converters.ts ConvKind.EpochUS subtracts the offset matter->WS); HA adds 946684800 s itself. 0x0003_06d7_6a39_3000 = 851947200000000 us = 2026-12-30T12:00:00Z",
     "cluster": 56, "attr": 0,
-    "tlv": "04 00",
-    "expect": 946684800000000
+    "tlv": "07 00 30 39 6a d7 06 03 00",
+    "expect": 851947200000000
   },
   {
     "name": "struct-in-list with a nested struct field (unknown cluster, exercises recursion)",
@@ -29,7 +29,7 @@
   },
   {
     "name": "56/0 nullable epoch attribute sent as TLV Null",
-    "why": "apply_epoch passes Null through untouched (a nullable epoch_us attribute reporting no value)",
+    "why": "a nullable epoch_us attribute reporting no value",
     "cluster": 56, "attr": 0,
     "tlv": "14",
     "expect": null

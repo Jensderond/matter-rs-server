@@ -2,8 +2,10 @@
 //! values: decimal field-id keys) and *name-based* (command responses and
 //! event data: camelCase keys from the `gen` IDL tables).
 //!
-//! Octet strings are base64 (STANDARD, padded) and epoch fields are Unix on the
-//! JSON side but Matter-relative in TLV, so both directions shift them.
+//! Octet strings are base64 (STANDARD, padded). Epoch fields (`epoch_s` /
+//! `epoch_us`) are plain integers here: like Node's, our wire carries the
+//! Matter-epoch value the device uses, in every direction and at every depth.
+//! HA adds the offset to Unix itself, so shifting here would apply it twice.
 
 use std::collections::BTreeMap;
 
@@ -15,7 +17,6 @@ use rs_matter::error::{Error, ErrorCode};
 use rs_matter::tlv::{TLVElement, TLVTag, TLVValue, TLVWrite};
 
 pub const MATTER_EPOCH_OFFSET_S: u64 = 946_684_800; // 2000-01-01 - 1970-01-01
-pub const MATTER_EPOCH_OFFSET_US: u64 = 946_684_800_000_000;
 
 /// Nesting the read side accepts before giving up. Real IM payloads nest a
 /// handful of levels; malformed TLV arrives straight off the network and a
@@ -44,8 +45,6 @@ enum Base {
     Double,
     Utf8,
     Octets,
-    EpochS,
-    EpochUs,
 }
 
 const BASE_TYPES: &[(&str, Base)] = &[
@@ -54,8 +53,7 @@ const BASE_TYPES: &[(&str, Base)] = &[
     ("double", Base::Double),
     ("char_string", Base::Utf8), ("long_char_string", Base::Utf8),
     ("octet_string", Base::Octets), ("long_octet_string", Base::Octets),
-    ("epoch_s", Base::EpochS),
-    ("epoch_us", Base::EpochUs),
+    ("epoch_s", Base::Unsigned(4)), ("epoch_us", Base::Unsigned(8)),
     ("int8u", Base::Unsigned(1)), ("enum8", Base::Unsigned(1)), ("bitmap8", Base::Unsigned(1)),
     ("percent", Base::Unsigned(1)), ("fabric_idx", Base::Unsigned(1)),
     ("action_id", Base::Unsigned(1)), ("priority", Base::Unsigned(1)), ("status", Base::Unsigned(1)),
@@ -158,32 +156,13 @@ fn tlv_to_json_at(elem: &TLVElement, depth: u8) -> Result<Value, Error> {
     })
 }
 
-/// Attribute values stay tag-based on the wire; the only type-driven step is
-/// the epoch shift, and only at the top level.
-///
-/// Nested epoch fields deliberately pass through raw: matter.js's own wire
-/// format carries Matter-epoch values at every depth, not Unix. The JS
-/// layer's *internal* values are Unix
-/// (`matterjs-server/packages/ws-controller/test/TimeSyncCommandsTest.ts:61`
-/// — `utcTime` equals `BigInt(NOW_MS) * 1000n`, Unix µs; `:64`/`:173-176`
-/// pass a positive `MATTER_EPOCH_OFFSET_US` for an entry required to be "at
-/// the Matter epoch", which is what pins the constant's sign), but
-/// `Converters.ts:394-399` *subtracts* that offset when converting
-/// matter -> WS — i.e. it re-encodes back to Matter epoch before the value
-/// ever reaches the wire. So passing nested fields through raw here matches
-/// Node's actual wire bytes exactly.
-///
-/// The top-level shift to Unix, by contrast, is pre-existing plan-2
-/// behaviour: a known divergence from Node's wire (which stays Matter-epoch
-/// even at the top level) whose parity question is open for the maintainer
-/// to rule on — see README's "Accepted parity gaps" #7. This function does
-/// not change that; it only stops shifting nested fields, which Task 5 had
-/// wrongly started doing.
-pub fn attr_value_to_json(cluster: u32, attr: u32, elem: &TLVElement) -> Result<Value, Error> {
-    let ty = matter_rs_gen::cluster(cluster)
-        .and_then(|c| c.attr(attr))
-        .map_or("", |a| a.ty);
-    apply_epoch(ty, tlv_to_json(elem)?)
+/// Attribute values stay tag-based on the wire, so nothing here depends on the
+/// attribute's type. Epoch values in particular pass through raw: matter.js
+/// holds Unix times internally, but `convertMatterToWebSocket` in Converters.ts
+/// (`ConvKind.EpochS` / `EpochUS`) subtracts the Matter-epoch offset again
+/// before the value reaches the wire.
+pub fn attr_value_to_json(_cluster: u32, _attr: u32, elem: &TLVElement) -> Result<Value, Error> {
+    tlv_to_json(elem)
 }
 
 pub fn tlv_to_json_named(elem: &TLVElement, fields: &[Field], cluster: &Cluster) -> Result<Value, Error> {
@@ -223,7 +202,7 @@ fn named_field_to_json(elem: &TLVElement, f: &Field, cluster: &Cluster, depth: u
         return Ok(s);
     }
     let Some(nested) = cluster.find_struct(f.ty) else {
-        return apply_epoch(f.ty, tlv_to_json_at(elem, depth)?);
+        return tlv_to_json_at(elem, depth);
     };
     match elem.value()? {
         TLVValue::Struct => tlv_to_json_named_at(elem, nested.fields, cluster, depth),
@@ -236,21 +215,6 @@ fn named_field_to_json(elem: &TLVElement, f: &Field, cluster: &Cluster, depth: u
         }
         _ => tlv_to_json_at(elem, depth), // nullable struct field, or a device that sent something else
     }
-}
-
-/// Matter epochs count from 2000-01-01; the wire JSON uses Unix.
-pub(crate) fn apply_epoch(ty: &str, v: Value) -> Result<Value, Error> {
-    let offset = match base_type(ty) {
-        Some(Base::EpochS) => MATTER_EPOCH_OFFSET_S,
-        Some(Base::EpochUs) => MATTER_EPOCH_OFFSET_US,
-        _ => return Ok(v),
-    };
-    // A nullable epoch that came back Null - or a device that sent something
-    // else entirely - passes through untouched.
-    let Some(matter) = v.as_u64() else { return Ok(v) };
-    // Overflow must not fall back to `v`: that would emit a Matter-relative
-    // value as if it were already Unix, and the reverse trip would "succeed".
-    matter.checked_add(offset).map(Value::from).ok_or_else(invalid)
 }
 
 /// Deliberately unguarded against deep nesting, unlike the read side: JSON
@@ -376,11 +340,6 @@ fn write_base<W: TLVWrite>(w: &mut W, tag: &TLVTag, v: &Value, base: Base) -> Re
                 .decode(v.as_str().ok_or_else(invalid)?).map_err(|_| invalid())?;
             w.str(tag, &raw)
         }
-        Base::EpochS => {
-            let matter = to_matter_epoch(v, MATTER_EPOCH_OFFSET_S)?;
-            w.u32(tag, u32::try_from(matter).map_err(|_| invalid())?)
-        }
-        Base::EpochUs => w.u64(tag, to_matter_epoch(v, MATTER_EPOCH_OFFSET_US)?),
         Base::Unsigned(bytes) => write_unsigned(w, tag, v, bytes),
         Base::Signed(bytes) => write_signed(w, tag, v, bytes),
     }
@@ -470,12 +429,6 @@ fn write_signed<W: TLVWrite>(w: &mut W, tag: &TLVTag, v: &Value, bytes: u8) -> R
         }
         _ => w.i64(tag, n),
     }
-}
-
-/// Inverse of `apply_epoch`. A value below the offset can't be a Unix
-/// timestamp, so reject it rather than wrap into a bogus Matter epoch.
-fn to_matter_epoch(v: &Value, offset: u64) -> Result<u64, Error> {
-    v.as_u64().ok_or_else(invalid)?.checked_sub(offset).ok_or_else(invalid)
 }
 
 fn as_f64(v: &Value) -> Result<f64, Error> {
@@ -639,7 +592,7 @@ mod tests {
             json!({"groupKeySet": {
                 "groupKeySetID": 42,
                 "epochKey0": "3q0=",
-                "epochStartTime0": 100u64 + MATTER_EPOCH_OFFSET_US,
+                "epochStartTime0": 100,
             }})
         );
     }
@@ -647,8 +600,8 @@ mod tests {
     #[test]
     fn uppercase_idl_type_names_are_recognized_on_read() {
         // MediaPlayback StateChanged declares `EPOCH_US startTime = 1` in caps,
-        // and gen keeps that spelling; it must convert exactly like `epoch_us`
-        // (its lowercase sibling GroupKeySetStruct.epochStartTime0 does).
+        // and gen keeps that spelling; it must come out raw exactly like
+        // `epoch_us` (its lowercase sibling GroupKeySetStruct.epochStartTime0).
         let cluster = matter_rs_gen::cluster(1286).unwrap();
         let ev = cluster.event(0).unwrap();
         assert_eq!(ev.fields.iter().find(|f| f.code == 1).unwrap().ty, "EPOCH_US");
@@ -658,7 +611,7 @@ mod tests {
             w.end_container().unwrap();
         });
         let v = tlv_to_json_named(&TLVElement::new(&bytes), ev.fields, cluster).unwrap();
-        assert_eq!(v, json!({"startTime": 100u64 + MATTER_EPOCH_OFFSET_US}));
+        assert_eq!(v, json!({"startTime": 100}));
     }
 
     #[test]
@@ -669,8 +622,8 @@ mod tests {
                    write(&json!("3q0="), hint("octet_string")).unwrap());
         assert_eq!(write(&json!("hi"), hint("CHAR_STRING")).unwrap(),
                    write(&json!("hi"), hint("char_string")).unwrap());
-        assert_eq!(write(&json!(100u64 + MATTER_EPOCH_OFFSET_US), hint("EPOCH_US")).unwrap(),
-                   write(&json!(100u64 + MATTER_EPOCH_OFFSET_US), hint("epoch_us")).unwrap());
+        assert_eq!(write(&json!(100), hint("EPOCH_US")).unwrap(),
+                   write(&json!(100), hint("epoch_us")).unwrap());
         assert!(write(&json!(300), hint("INT8U")).is_err());
         assert!(write(&json!(300), hint("int8u")).is_err());
     }
@@ -795,13 +748,13 @@ mod tests {
         let cluster = matter_rs_gen::cluster(63).unwrap();
         let input = cluster.find_struct("KeySetWriteRequest").unwrap();
         let resp = cluster.find_struct("KeySetReadResponse").unwrap();
-        let unix_us = 100u64 + MATTER_EPOCH_OFFSET_US;
+        let start_us = 851_947_200_000_000u64;
         let named = json!({"groupKeySet": {
             "groupKeySetID": 42, "groupKeySecurityPolicy": 1,
-            "epochKey0": "3q0=", "epochStartTime0": unix_us, "epochKey1": null,
+            "epochKey0": "3q0=", "epochStartTime0": start_us, "epochKey1": null,
         }});
         let tagged = json!({"groupKeySet": {
-            "0": 42, "1": 1, "2": "3q0=", "3": unix_us, "4": null,
+            "0": 42, "1": 1, "2": "3q0=", "3": start_us, "4": null,
         }});
         let encode = |payload: &Value| {
             let mut buf = [0u8; 128];
@@ -812,9 +765,9 @@ mod tests {
         };
         let from_named = encode(&named);
         assert_eq!(from_named, encode(&tagged));
-        // epoch_us survives the round trip: written matter-relative, read back Unix.
+        // epoch_us crosses raw both ways.
         let back = tlv_to_json_named(&TLVElement::new(&from_named), resp.fields, cluster).unwrap();
-        assert_eq!(back["groupKeySet"]["epochStartTime0"], json!(unix_us));
+        assert_eq!(back["groupKeySet"]["epochStartTime0"], json!(start_us));
         assert_eq!(back["groupKeySet"]["epochKey0"], json!("3q0="));
         assert_eq!(back["groupKeySet"]["epochKey1"], Value::Null);
     }
@@ -921,47 +874,24 @@ mod tests {
     }
 
     #[test]
-    fn epoch_seconds_attribute_converts_to_unix() {
-        let bytes = build(|w| { w.u32(&TLVTag::Anonymous, 100).unwrap(); });
-        let v = apply_epoch("epoch_s", tlv_to_json(&TLVElement::new(&bytes)).unwrap()).unwrap();
-        assert_eq!(v, json!(100u64 + MATTER_EPOCH_OFFSET_S));
-    }
-
-    #[test]
-    fn epoch_seconds_attribute_via_attr_table() {
-        // SmokeCoAlarm (92) expiryDate (12) is typed epoch_s in the IDL.
+    fn epoch_attributes_pass_through_raw() {
+        // SmokeCoAlarm (92) expiryDate (12) is epoch_s, TimeSynchronization (56)
+        // UTCTime (0) is epoch_us. Node's wire is Matter-epoch for both.
         assert_eq!(matter_rs_gen::cluster(92).unwrap().attr(12).unwrap().ty, "epoch_s");
-        let bytes = build(|w| { w.u32(&TLVTag::Anonymous, 100).unwrap(); });
-        let v = attr_value_to_json(92, 12, &TLVElement::new(&bytes)).unwrap();
-        assert_eq!(v, json!(100u64 + MATTER_EPOCH_OFFSET_S));
+        assert_eq!(matter_rs_gen::cluster(56).unwrap().attr(0).unwrap().ty, "epoch_us");
+        let secs = build(|w| { w.u32(&TLVTag::Anonymous, 100).unwrap(); });
+        assert_eq!(attr_value_to_json(92, 12, &TLVElement::new(&secs)).unwrap(), json!(100));
+        let micros = build(|w| { w.u64(&TLVTag::Anonymous, u64::MAX).unwrap(); });
+        assert_eq!(attr_value_to_json(56, 0, &TLVElement::new(&micros)).unwrap(), json!(u64::MAX));
     }
 
     #[test]
-    fn epoch_micros_attribute_converts_to_unix() {
-        // TimeSynchronization (56) UTCTime (0) is typed epoch_us in the IDL, so
-        // attr_value_to_json must pick the offset up from the gen tables.
-        let bytes = build(|w| { w.u64(&TLVTag::Anonymous, 100).unwrap(); });
-        let v = attr_value_to_json(56, 0, &TLVElement::new(&bytes)).unwrap();
-        assert_eq!(v, json!(100u64 + MATTER_EPOCH_OFFSET_US));
-    }
-
-    #[test]
-    fn epoch_read_overflow_errors() {
-        // Emitting the unshifted value would look like a valid Unix timestamp
-        // and the reverse trip would "succeed" on a different instant.
-        assert!(apply_epoch("epoch_us", json!(u64::MAX)).is_err());
-        // A nullable epoch that came back Null still passes through.
-        assert_eq!(apply_epoch("epoch_s", Value::Null).unwrap(), Value::Null);
-    }
-
-    #[test]
-    fn epoch_write_bounds_are_checked() {
-        // Below the Matter epoch: not a Unix timestamp at all.
-        assert!(write(&json!(100), hint("epoch_s")).is_err());
-        assert!(write(&json!(100), hint("epoch_us")).is_err());
-        // epoch_s is a u32 on the wire, so a Unix time past 2106 doesn't fit.
-        assert!(write(&json!(MATTER_EPOCH_OFFSET_S + u32::MAX as u64), hint("epoch_s")).is_ok());
-        assert!(write(&json!(MATTER_EPOCH_OFFSET_S + u32::MAX as u64 + 1), hint("epoch_s")).is_err());
+    fn epoch_writes_are_raw_and_range_checked() {
+        assert_eq!(write(&json!(100), hint("epoch_s")).unwrap(), write(&json!(100), hint("int32u")).unwrap());
+        assert_eq!(write(&json!(100), hint("epoch_us")).unwrap(), write(&json!(100), hint("int64u")).unwrap());
+        // epoch_s is a u32 on the wire.
+        assert!(write(&json!(u32::MAX), hint("epoch_s")).is_ok());
+        assert!(write(&json!(u32::MAX as u64 + 1), hint("epoch_s")).is_err());
     }
 
     #[test]
@@ -1017,49 +947,21 @@ mod tests {
         assert_eq!(v, json!({"groupKeySet": "\u{FFFD}y"}));
     }
 
-    /// Nested epoch fields pass through raw, matching Node's actual wire
-    /// bytes: matter.js's WS wire carries Matter-epoch values at every depth
-    /// (`TimeSyncCommandsTest.ts:61` — the JS layer's own `utcTime` is Unix
-    /// µs; `:64`/`:173-176` pin `MATTER_EPOCH_OFFSET_US` as positive), and
-    /// `Converters.ts:394-399` subtracts that offset converting matter -> WS,
-    /// re-encoding back to Matter epoch before the value reaches the wire.
     /// TimeSynchronization.timeZone (56/5) is a list of TimeZoneStruct whose
-    /// field 1 validAt is epoch_us: the nested value must stay raw. Top-level
-    /// epoch attributes still convert to Unix (pre-existing plan-2 behaviour,
-    /// README "Accepted parity gaps" #7 — open maintainer question, not
-    /// changed here).
+    /// field 1 validAt is epoch_us: nested epochs are as raw as top-level ones.
     #[test]
-    fn nested_epoch_fields_pass_through_raw_top_level_still_converts() {
+    fn nested_epoch_fields_pass_through_raw() {
         // [ { 0: offset=3600, 1: validAt=0 (Matter epoch), 2: "CET" } ]
-        let bytes = {
-            let mut buf = [0u8; 128];
-            let mut wb = WriteBuf::new(&mut buf);
-            wb.start_array(&TLVTag::Anonymous).unwrap();
-            wb.start_struct(&TLVTag::Anonymous).unwrap();
-            wb.i32(&TLVTag::Context(0), 3600).unwrap();
-            wb.u64(&TLVTag::Context(1), 0).unwrap();
-            wb.utf8(&TLVTag::Context(2), "CET").unwrap();
-            wb.end_container().unwrap();
-            wb.end_container().unwrap();
-            wb.as_slice().to_vec()
-        };
+        let bytes = build(|w| {
+            w.start_array(&TLVTag::Anonymous).unwrap();
+            w.start_struct(&TLVTag::Anonymous).unwrap();
+            w.i32(&TLVTag::Context(0), 3600).unwrap();
+            w.u64(&TLVTag::Context(1), 0).unwrap();
+            w.utf8(&TLVTag::Context(2), "CET").unwrap();
+            w.end_container().unwrap();
+            w.end_container().unwrap();
+        });
         let v = attr_value_to_json(56, 5, &TLVElement::new(&bytes)).unwrap();
-        assert_eq!(
-            v,
-            json!([{"0": 3600, "1": 0, "2": "CET"}]),
-            "validAt is nested: it must pass through raw, matching Node's wire"
-        );
-
-        // Top-level epoch attributes keep working: 56/0 UTCTime is epoch_us.
-        let top = {
-            let mut buf = [0u8; 16];
-            let mut wb = WriteBuf::new(&mut buf);
-            wb.u64(&TLVTag::Anonymous, 0).unwrap();
-            wb.as_slice().to_vec()
-        };
-        assert_eq!(
-            attr_value_to_json(56, 0, &TLVElement::new(&top)).unwrap(),
-            json!(946_684_800_000_000u64)
-        );
+        assert_eq!(v, json!([{"0": 3600, "1": 0, "2": "CET"}]));
     }
 }

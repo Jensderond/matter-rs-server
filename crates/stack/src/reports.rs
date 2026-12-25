@@ -48,9 +48,9 @@ use crate::tlv_json;
 /// Exists because three call sites need the identical walk: `read_attributes`,
 /// Task 15's subscribe-priming loop, and `ReportSink` below. All three also want
 /// the same error policy — log and skip. A wildcard interview reads thousands of
-/// paths, and one attribute the device encodes badly (a nullable `epoch_us` sent
-/// as `0xFFFF_FFFF_FFFF_FFFF` rather than TLV Null overflows `apply_epoch`, for
-/// instance) must not discard every other attribute on the node.
+/// paths, and one attribute the device encodes badly (containers nested past
+/// `tlv_json`'s depth cap, for instance) must not discard every other attribute
+/// on the node.
 ///
 /// The non-obvious job is reassembling chunked lists. When a list attribute does
 /// not fit the remaining TX space, devices split it into N+1
@@ -458,9 +458,9 @@ fn node_event(data: &EventData<'_>) -> NodeEventData {
 ///
 /// So this now matches both rs-matter's own doc comment
 /// (`rs-matter-ref/rs-matter/src/im/encoding/event.rs:349`) and CHIP, which
-/// stamps `Timestamp::Epoch` in milliseconds too. `MATTER_EPOCH_OFFSET_US` still
-/// applies to `epoch-us` *attribute* fields (`tlv_json`) — that is a different
-/// spec type, and only the event timestamp was misread.
+/// stamps `Timestamp::Epoch` in milliseconds too. `epoch-us` *data* fields
+/// (`tlv_json`) are a different spec type: those are Matter-epoch, and reach the
+/// client unconverted.
 ///
 /// Delta-encoded timestamps are relative to the previous event on the same
 /// subscription, which we do not retain across chunks, so they fall back to the
@@ -854,16 +854,23 @@ mod tests {
     fn one_bad_attribute_does_not_lose_the_others() {
         // 0/40/1 is BasicInformation.vendorName (char_string) — fine.
         let good = build(|w| w.utf8(&TLVTag::Anonymous, "acme").unwrap());
-        // 6/47/2 (PowerSource) does not matter; what matters is that this path's
-        // gen type is epoch_us so `apply_epoch` overflows on the u64 sentinel.
-        let bad = build(|w| w.u64(&TLVTag::Anonymous, u64::MAX).unwrap());
-        let epoch_us_path = epoch_us_attr();
+        // Containers nested past `tlv_json`'s depth cap: framed correctly, so the
+        // report around it still parses, but not convertible.
+        let bad = build(|w| {
+            for _ in 0..40 {
+                w.start_array(&TLVTag::Anonymous).unwrap();
+            }
+            for _ in 0..40 {
+                w.end_container().unwrap();
+            }
+        });
+        assert!(tlv_json::tlv_to_json(&TLVElement::new(&bad)).is_err());
 
         let bytes = report_bytes(
             &[
                 AttrResp::Data(AttrData::new(
                     None,
-                    path(epoch_us_path.0, epoch_us_path.1, epoch_us_path.2, None),
+                    path(0, 56, 0, None),
                     TLVElement::new(&bad),
                 )),
                 AttrResp::Data(AttrData::new(None, path(0, 40, 1, None), TLVElement::new(&good))),
@@ -873,16 +880,6 @@ mod tests {
         let acc = absorb(&bytes);
         assert_eq!(acc.failures(), 1, "the bad attribute is counted, not fatal");
         assert_eq!(acc.into_pairs(), vec![("0/40/1".to_string(), json!("acme"))]);
-    }
-
-    /// Find any `(endpoint, cluster, attr)` whose `gen` type is `epoch_us`, so
-    /// the overflow test does not hard-code a cluster that may be re-spelled.
-    fn epoch_us_attr() -> (u16, u32, u32) {
-        // TimeSynchronization (56) / UTCTime (0) is epoch_us in V1.6.0.0.
-        let c = matter_rs_gen::cluster(56).expect("TimeSynchronization");
-        let a = c.attr(0).expect("UTCTime");
-        assert!(a.ty.eq_ignore_ascii_case("epoch_us"), "expected epoch_us, got {}", a.ty);
-        (0, 56, 0)
     }
 
     #[test]
