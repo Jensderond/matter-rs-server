@@ -126,6 +126,8 @@ async fn main() {
         vendor_id: config.vendor_id,
         fabric_label,
         primary_interface: config.primary_interface.clone(),
+        // For test runs only, hence an environment variable and not a flag.
+        mdns_hostname: std::env::var("MRS_MDNS_HOSTNAME").ok().filter(|h| !h.is_empty()),
     });
 
     // Three distinct failure modes, all fatal, none of them "still starting":

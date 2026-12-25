@@ -30,6 +30,7 @@ async fn stack_boots_persists_identity_and_shuts_down() {
         vendor_id: 0xFFF1,
         fabric_label: "HomeAssistant".into(),
         primary_interface: None,
+        mdns_hostname: Some("matter-rs-server-test".into()),
     });
     let ready = tokio::time::timeout(Duration::from_secs(30), ready)
         .await
@@ -70,6 +71,7 @@ async fn stack_boots_persists_identity_and_shuts_down() {
             vendor_id: 0xFFF1,
             fabric_label: "HomeAssistant".into(),
             primary_interface: None,
+            mdns_hostname: Some("matter-rs-server-test".into()),
         });
     let refused = tokio::time::timeout(Duration::from_secs(10), second_ready)
         .await

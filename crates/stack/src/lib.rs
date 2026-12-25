@@ -31,7 +31,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::runtime::{Reply, StackRequest};
 
 /// How the stack thread is configured at boot. Everything here comes from the
-/// server's CLI/config; nothing is read from the environment.
+/// server's CLI/config; this crate reads nothing from the environment itself.
 pub struct StackConfig {
     pub storage: Arc<Storage>,
     pub fabric_id: u64,
@@ -40,6 +40,9 @@ pub struct StackConfig {
     /// `--primary-interface`: pins the interface mDNS binds to, instead of
     /// letting the heuristic pick (which can land on a docker/VM bridge).
     pub primary_interface: Option<String>,
+    /// The hostname to announce over mDNS instead of `matter-rs-server`. For test
+    /// runs, so that they do not claim the production server's name on the LAN.
+    pub mdns_hostname: Option<String>,
 }
 
 /// What the caller needs before it starts serving: the identity Home Assistant

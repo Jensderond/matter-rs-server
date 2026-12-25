@@ -314,7 +314,12 @@ pub(crate) fn run_stack(
     // Degraded, not dead: live sessions and subscriptions keep working without
     // mDNS, but every node that has none — all of them, at boot — stays unreachable
     // until it is back. So it is retried forever and never ends the stack.
-    let mdns_fut = mdns::run(matter, &ctx.crypto, config.primary_interface.as_deref());
+    let mdns_fut = mdns::run(
+        matter,
+        &ctx.crypto,
+        config.primary_interface.as_deref(),
+        config.mdns_hostname.as_deref().unwrap_or(mdns::DEFAULT_HOSTNAME),
+    );
 
     // Also degraded-not-dead: losing the resumption cache means a full CASE
     // handshake next time, which is the same fallback any resumption miss takes.

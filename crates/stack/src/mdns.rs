@@ -6,7 +6,7 @@
 //!
 //! 1. the `SPIKE_IFACE` environment variable became an [`Option<&str>`]
 //!    parameter, fed from `--primary-interface`;
-//! 2. the published hostname is [`HOSTNAME`];
+//! 2. the published hostname is [`DEFAULT_HOSTNAME`], unless configured otherwise;
 //! 3. `log` became `tracing`.
 //!
 //! The multicast-join-failure-is-a-warning behaviour is kept verbatim, and so is
@@ -37,7 +37,10 @@ use socket2::{Domain, Protocol, Socket, Type};
 /// deviation. The obvious fix, if it ever bites, is to suffix the
 /// `compressed_fabric_id` (already carried on `crate::ReadyInfo`), which is
 /// unique per controller identity.
-const HOSTNAME: &str = "matter-rs-server";
+///
+/// Test runs do pass another one (`crate::StackConfig::mdns_hostname`): a developer
+/// machine must not announce the name of the production server on its LAN.
+pub(crate) const DEFAULT_HOSTNAME: &str = "matter-rs-server";
 
 /// The interface addresses mDNS binds and advertises on.
 #[derive(Debug)]
@@ -62,11 +65,16 @@ const RETRY_MAX: Duration = Duration::from_secs(60);
 /// a server that boots before its interface has an IPv4 address. Giving up on that
 /// would leave every node unreachable until a restart: a node is found over mDNS
 /// whenever there is no live session to it, and at boot there are none.
-pub(crate) async fn run<C: Crypto>(matter: &Matter<'_>, crypto: &C, iface: Option<&str>) {
+pub(crate) async fn run<C: Crypto>(
+    matter: &Matter<'_>,
+    crypto: &C,
+    iface: Option<&str>,
+    hostname: &str,
+) {
     let mut delay = None;
     loop {
         let started = Instant::now();
-        let outcome = run_builtin_mdns(matter, crypto, iface).await;
+        let outcome = run_builtin_mdns(matter, crypto, iface, hostname).await;
         let next = retry_delay(delay, started.elapsed());
         delay = Some(next);
 
@@ -103,6 +111,7 @@ async fn run_builtin_mdns<C: Crypto>(
     matter: &Matter<'_>,
     crypto: C,
     iface: Option<&str>,
+    hostname: &str,
 ) -> Result<(), Error> {
     let all = if_addrs::get_if_addrs()
         .map_err(|e| iface_error(format!("enumerating network interfaces failed: {e}")))?;
@@ -153,7 +162,7 @@ async fn run_builtin_mdns<C: Crypto>(
         .run(
             &socket,
             &socket,
-            &Host { hostname: HOSTNAME, ip: ipv4_addr, ipv6: &[ipv6_addr] },
+            &Host { hostname, ip: ipv4_addr, ipv6: &[ipv6_addr] },
             Some(ipv4_addr),
             Some(interface),
             matter,

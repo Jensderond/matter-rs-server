@@ -25,6 +25,8 @@ async fn binary_serves_health_and_ws_and_stops_on_sigterm() {
         .args(["--port", "0"]) // 0 = kernel-picked; printed on stdout as "listening on <addr>"
         .args(["--storage-path", dir.path().to_str().unwrap()])
         .args(["--listen-address", "127.0.0.1"])
+        // Not the production server's name: this announces on the real LAN.
+        .env("MRS_MDNS_HOSTNAME", "matter-rs-server-test")
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()

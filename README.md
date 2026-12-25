@@ -233,7 +233,9 @@ narrow the WS bind only; they do not affect the Matter transport.
   itself.
 - **Fixed mDNS hostname `matter-rs-server`.** rs-matter's `BuiltinMdns` does no
   name-conflict resolution, so two instances on one LAN segment publish
-  conflicting records for `matter-rs-server.local`.
+  conflicting records for `matter-rs-server.local`. For a run on a developer
+  machine, set `MRS_MDNS_HOSTNAME` to another name (the smoke and
+  boot tests do).
 - **mDNS degradation is log-only** — no event and no flag on the WS API. When the
   mDNS runner fails (say, because the interface has no IPv4 address yet at boot), it
   is retried after 2 s, doubling to 60 s, with one `mDNS is down` warning per
