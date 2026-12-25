@@ -2,6 +2,8 @@
 //! pairing code or on-network filter, opening a commissioning window, and
 //! mDNS discovery of commissionable devices.
 
+use std::net::{IpAddr, SocketAddr};
+
 use serde_json::{json, Map, Value};
 
 use matter_rs_wire::error::ServerErrorCode;
@@ -102,6 +104,22 @@ pub async fn commission_with_code(c: &MatterController, args: &Map<String, Value
     do_commission(c, PaseTarget::Code { code: code.to_string() }).await
 }
 
+/// Where to commission for a client-supplied `ip_addr`, or `None` to discover the
+/// device instead. That is Node's answer to a link-local address (with or without
+/// a zone id): it may well come from a phone, whose `%eth0` means nothing here.
+///
+/// Through `SocketAddr` rather than `format!("{ip_addr}:5540")`, which for an IPv6
+/// address yields `fd12::5:5540`: no brackets, so no longer an address and a port.
+fn commissionee_addr(ip_addr: &str) -> Result<Option<SocketAddr>, CommandError> {
+    if ip_addr.is_empty() || ip_addr.to_ascii_lowercase().starts_with("fe80") {
+        return Ok(None);
+    }
+    // Only a link-local address needs its zone id, so drop it from any other.
+    let bare = ip_addr.split('%').next().unwrap_or(ip_addr);
+    let ip: IpAddr = bare.parse().map_err(|e| invalid(format!("invalid ip_addr {ip_addr:?}: {e}")))?;
+    Ok(Some(SocketAddr::new(ip, 5540)))
+}
+
 pub async fn commission_on_network(c: &MatterController, args: &Map<String, Value>) -> Result<Value, CommandError> {
     let passcode: u32 = narrow(
         opt_u64(args, "setup_pin_code").ok_or_else(|| invalid("No passcode provided"))?,
@@ -130,8 +148,8 @@ pub async fn commission_on_network(c: &MatterController, args: &Map<String, Valu
         _ => {}
     }
 
-    let target = match opt_str(args, "ip_addr").filter(|ip| !ip.starts_with("fe80")) {
-        Some(ip_addr) => PaseTarget::Address { passcode, addr: format!("{ip_addr}:5540") },
+    let target = match opt_str(args, "ip_addr").map(commissionee_addr).transpose()?.flatten() {
+        Some(addr) => PaseTarget::Address { passcode, addr: addr.to_string() },
         None => PaseTarget::OnNetwork { passcode, long_discriminator, short_discriminator, vendor_id },
     };
     do_commission(c, target).await
@@ -318,14 +336,43 @@ mod tests {
         assert!(r.stack.calls().iter().any(|c| c.contains("address") && c.contains("addr=192.168.1.99:5540")));
     }
 
+    /// `fd12::5:5540`, without brackets, is what this used to send: the stack
+    /// rejected it, so commissioning by IPv6 address never worked.
+    #[tokio::test]
+    async fn commission_on_network_brackets_an_ipv6_ip_addr() {
+        for (ip_addr, expected) in [("fd12::5", "[fd12::5]:5540"), ("fd12::5%eth0", "[fd12::5]:5540")] {
+            let r = rig();
+            *r.stack.commission_response.lock().unwrap() =
+                Some(Ok(CommissionOutcome { device_fabric_index: 1, address: expected.into() }));
+            call(&r, "commission_on_network",
+                json!({"setup_pin_code": 20202021, "ip_addr": ip_addr})).await.unwrap();
+            assert!(r.stack.calls().iter().any(|c| c.ends_with(&format!("addr={expected}"))),
+                    "for {ip_addr}: {:?}", r.stack.calls());
+        }
+    }
+
+    #[tokio::test]
+    async fn commission_on_network_rejects_an_invalid_ip_addr() {
+        let r = rig();
+        for bad in ["not-an-address", "192.168.1.99:5540", "[fd12::5]:5540"] {
+            let e = call(&r, "commission_on_network",
+                json!({"setup_pin_code": 20202021, "ip_addr": bad})).await.unwrap_err();
+            assert_eq!(e.code.code(), 8);
+            assert!(e.details.starts_with(&format!("invalid ip_addr {bad:?}")), "{}", e.details);
+        }
+        assert!(!r.stack.calls().iter().any(|c| c.starts_with("commission ")));
+    }
+
     #[tokio::test]
     async fn commission_on_network_link_local_ip_falls_back_to_on_network() {
-        let r = rig();
-        *r.stack.commission_response.lock().unwrap() =
-            Some(Ok(CommissionOutcome { device_fabric_index: 1, address: "192.168.1.50:5540".into() }));
-        call(&r, "commission_on_network",
-            json!({"setup_pin_code": 20202021, "ip_addr": "fe80::1"})).await.unwrap();
-        assert!(r.stack.calls().iter().any(|c| c.contains("onnetwork")));
+        for ip_addr in ["fe80::1", "fe80::1%eth0", "FE80::1", ""] {
+            let r = rig();
+            *r.stack.commission_response.lock().unwrap() =
+                Some(Ok(CommissionOutcome { device_fabric_index: 1, address: "192.168.1.50:5540".into() }));
+            call(&r, "commission_on_network",
+                json!({"setup_pin_code": 20202021, "ip_addr": ip_addr})).await.unwrap();
+            assert!(r.stack.calls().iter().any(|c| c.contains("onnetwork")), "for {ip_addr:?}");
+        }
     }
 
     #[tokio::test]
