@@ -22,8 +22,11 @@ use std::rc::Rc;
 use embassy_time::{Duration, Instant, Timer};
 use matter_rs_controller::stack_api::{NodeConnState, StackError, StackEvent};
 use rs_matter::crypto::Crypto;
-use rs_matter::im::client::{ImClient as _, SubscribeEstablished, SubscribeOutcome, TxOutcome};
-use rs_matter::im::{AttrPath, EventPath, GenericPath};
+use rs_matter::im::{
+    AttrPath, EventPath, GenericPath, ImClient as _, SubscribeEstablished, SubscribeOutcome,
+    TxOutcome,
+};
+use rs_matter::sc::ExchangeInitiator as _;
 use rs_matter::transport::exchange::Exchange;
 
 use crate::ctx::{

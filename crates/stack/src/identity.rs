@@ -17,7 +17,7 @@ use matter_rs_controller::storage::{ServerIdentity, Storage};
 use rs_matter::cert::gen::VALID_FOREVER;
 use rs_matter::cert::{CertRef, MAX_CERT_TLV_AND_ASN1_LEN};
 use rs_matter::crypto::{
-    CanonAeadKey, CanonAeadKeyRef, CanonPkcSecretKey, CanonPkcSecretKeyRef, Crypto, RngCore as _,
+    CanonAeadKey, CanonAeadKeyRef, CanonPkcSecretKey, CanonPkcSecretKeyRef, Crypto, Rng as _,
     SecretKey, SigningSecretKey,
 };
 use rs_matter::error::{Error, ErrorCode};
@@ -283,7 +283,9 @@ fn finish_identity<C: Crypto>(
 /// This is spike finding 1's real cause, and it is upstream's bug, not ours:
 /// `NocGenerator::encode_serial_asn1` (`onboard/noc.rs:237`) pads correctly, so
 /// NOCs were never affected, and the finding's "rs-matter's ICAC encoding" theory
-/// was really the same unpadded-serial coin flip in `IcacGenerator`. Redrawing is
+/// was really the same unpadded-serial coin flip in `IcacGenerator`. Fixed
+/// upstream since 0.4.0 (#549), so the first draw is always usable now and the
+/// loop is only a guard. Before that, redrawing was
 /// the smallest fix available to a downstream caller: `RcacGenerator` does not
 /// take a serial, and reaching past it to `CertGenerator` would mean owning the
 /// whole RCAC subject/issuer/extension layout here.
@@ -408,7 +410,7 @@ mod tests {
         static M2: StaticCell<Matter> = StaticCell::new();
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(dir.path()).unwrap();
-        let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
+        let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
 
         let m1 = M1.uninit().init_with(Matter::init(&TEST_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, 0));
         let (id1, idx1) = ensure_identity(m1, &crypto, &storage, 1, 0xFFF1, "HomeAssistant").unwrap();
@@ -438,7 +440,7 @@ mod tests {
         static M2: StaticCell<Matter> = StaticCell::new();
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(dir.path()).unwrap();
-        let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
+        let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
 
         let (id1, _) = ensure_identity(init(&M1), &crypto, &storage, 1, 0xFFF1, "HomeAssistant").unwrap();
         let (id2, _) = ensure_identity(init(&M2), &crypto, &storage, 42, 0x1234, "Other").unwrap();
@@ -466,7 +468,7 @@ mod tests {
         static M4: StaticCell<Matter> = StaticCell::new();
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(dir.path()).unwrap();
-        let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
+        let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
         let server = dir.path().join("server.json");
 
         let (id, _) = ensure_identity(init(&M0), &crypto, &storage, 1, 0xFFF1, "HA").unwrap();
@@ -509,7 +511,7 @@ mod tests {
         static M2: StaticCell<Matter> = StaticCell::new();
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(dir.path()).unwrap();
-        let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
+        let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
 
         let (id1, _) = ensure_identity(init(&M1), &crypto, &storage, 1, 0xFFF1, "HA").unwrap();
 
@@ -533,7 +535,7 @@ mod tests {
         static M: StaticCell<Matter> = StaticCell::new();
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(dir.path()).unwrap();
-        let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
+        let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
         ensure_identity(init(&M), &crypto, &storage, 1, 0xFFF1, "HA").unwrap();
 
         // Simulated restart: the CA comes off disk, exactly as ops/commission will.
@@ -571,7 +573,7 @@ mod tests {
         static M: StaticCell<Matter> = StaticCell::new();
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(dir.path()).unwrap();
-        let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
+        let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
 
         let matter = init(&M);
         let label = "é".repeat(32); // 32 chars, 64 bytes: legal per normalize_fabric_label
@@ -592,7 +594,7 @@ mod tests {
         static M2: StaticCell<Matter> = StaticCell::new();
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(dir.path()).unwrap();
-        let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
+        let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
         ensure_identity(init(&M1), &crypto, &storage, 1, 0xFFF1, "HA").unwrap();
 
         let mut tampered = storage.load_identity().unwrap().unwrap();
@@ -616,7 +618,7 @@ mod tests {
         static M2: StaticCell<Matter> = StaticCell::new();
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(dir.path()).unwrap();
-        let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
+        let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
         ensure_identity(init(&M1), &crypto, &storage, 1, 0xFFF1, "HA").unwrap();
 
         let mut tampered = storage.load_identity().unwrap().unwrap();
@@ -643,7 +645,7 @@ mod tests {
     /// with probability `1 - 2^-32` — i.e. always, in practice.
     #[test]
     fn every_generated_rcac_serial_survives_a_strict_der_encoder() {
-        let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
+        let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
         for _ in 0..32 {
             let (_, rcac) = generate_usable_rcac(&crypto, 1).expect("a usable RCAC");
             assert!(
@@ -653,24 +655,17 @@ mod tests {
         }
     }
 
-    /// A genuinely non-canonical RCAC — drawn straight from `RcacGenerator`, so
-    /// self-consistent and signed, exactly the `server.json` an install written
-    /// before the redraw loop holds. Returns `(identity, serial)`.
+    /// A genuinely non-canonical RCAC — self-consistent and signed, exactly the
+    /// `server.json` an install written before the redraw loop holds. Returns
+    /// `(identity, serial)`. The serial is spelled out because rs-matter's
+    /// `RcacGenerator` no longer draws such ones.
     fn mint_pre_fix_identity<C: Crypto>(crypto: &C) -> (ServerIdentity, Vec<u8>) {
-        for _ in 0..64 {
-            let mut buf = [0u8; MAX_CERT_TLV_AND_ASN1_LEN];
-            let mut gen = RcacGenerator::new(&mut buf);
-            let Ok((priv_key, rcac)) = gen.generate(crypto, 1, VALID_FOREVER) else { continue };
-            if matches!(serial_is_der_canonical(rcac), Ok(true)) {
-                continue; // a usable draw — we specifically want the other kind
-            }
-            let serial = TLVElement::new(rcac).structure().unwrap().find_ctx(1).unwrap()
-                .str().unwrap().to_vec();
-            let rcac = rcac.to_vec();
-            let id = finish_identity(crypto, 1, 0xFFF1, priv_key, &rcac).unwrap();
-            return (id, serial);
-        }
-        panic!("64 draws without a non-canonical serial is statistically impossible");
+        // The serial matter.js rejected.
+        let serial = vec![0xbf, 0xe6, 0x9e, 0xc7, 0x92, 0x06, 0x2c, 0x31];
+        let (priv_key, rcac) =
+            crate::noc::generate_rcac(crypto, &serial, Some(1), VALID_FOREVER).unwrap();
+        let id = finish_identity(crypto, 1, 0xFFF1, priv_key, &rcac).unwrap();
+        (id, serial)
     }
 
     /// An install whose `server.json` predates the redraw loop must still boot —
@@ -684,7 +679,7 @@ mod tests {
         static M: StaticCell<Matter> = StaticCell::new();
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(dir.path()).unwrap();
-        let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
+        let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
 
         let (pre_fix, serial) = mint_pre_fix_identity(&crypto);
         storage.create_identity(&pre_fix).unwrap();
@@ -707,7 +702,7 @@ mod tests {
     /// them, so an unreadable RCAC must not first be blamed on its serial number.
     #[test]
     fn the_stored_rcac_warning_is_silent_for_canonical_and_unreadable_certs() {
-        let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
+        let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
         let (_, good) = generate_usable_rcac(&crypto, 1).unwrap();
         let (bad, _) = mint_pre_fix_identity(&crypto);
 

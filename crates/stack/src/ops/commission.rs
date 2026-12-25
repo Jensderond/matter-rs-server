@@ -1,13 +1,12 @@
 //! Commissioning a new node onto our fabric, RCAC-direct.
 //!
-//! Line-for-line the spike flow (`spike/src/main.rs:229-350`, which passed
-//! against matter.js at this rs-matter rev), with the offline CA chain replaced
-//! by the persisted identity: PASE + over-PASE configuration
-//! (`Commissioner::commission`), then CASE + `CommissioningComplete`
-//! (`complete_via_case`). Both phases carry an outer timeout, because a device
-//! whose failsafe is still armed from a previous attempt answers everything
-//! `Busy` for ~60s (spike finding 2) and rs-matter's MRP retries would otherwise
-//! keep the request alive far past any caller's patience.
+//! The spike flow (`spike/src/main.rs:229-350`), with the offline CA chain
+//! replaced by the persisted identity: PASE + over-PASE configuration, then
+//! CASE + `CommissioningComplete` (both in [`super::commissioner`]). Both phases
+//! carry an outer timeout, because a device whose failsafe is still armed from a
+//! previous attempt answers everything `Busy` for ~60s (spike finding 2) and
+//! rs-matter's MRP retries would otherwise keep the request alive far past any
+//! caller's patience.
 
 use core::pin::pin;
 
@@ -16,17 +15,15 @@ use embassy_time::{Duration, Timer};
 use matter_rs_controller::stack_api::{
     CommissionOutcome, CommissionRequest, PaseTarget, StackError, StackErrorKind,
 };
-use rs_matter::cert::gen::VALID_FOREVER;
-use rs_matter::cert::{MAX_CERT_TLV_AND_ASN1_LEN, MAX_CERT_TLV_LEN};
+use rs_matter::cert::MAX_CERT_TLV_AND_ASN1_LEN;
 use rs_matter::crypto::Crypto;
-use rs_matter::onboard::noc::NocGenerator;
-use rs_matter::onboard::{CommissionOptions, Commissioner};
 use rs_matter::pairing::qr::QrPayload;
 use rs_matter::transport::network::mdns::CommissionableFilter;
 use rs_matter::transport::network::Address;
 
 use crate::ctx::{map_err, StackCtx, COMMISSION_TIMEOUT_SECS};
-use crate::ops::{addr_to_string, discovery, fabrics, ip_of};
+use crate::noc::NocGenerator;
+use crate::ops::{addr_to_string, commissioner, discovery, fabrics, ip_of};
 
 /// How long to wait for a commissionable advertisement. Generous because a
 /// device that has just been power-cycled may take seconds to start advertising,
@@ -50,12 +47,11 @@ pub(crate) async fn commission<C: Crypto>(
     //    root key and the ICAC is empty, because matter.js rejects rs-matter's
     //    ICAC (spike finding 1).
     //
-    //    `create_with_fabric_id`, not `create`: a fabric migrated from
-    //    matter.js has an RCAC whose subject DN legally omits the FabricId
-    //    RDN, which the plain constructor rejects — and the device NOCs it
-    //    mints must mirror the root's actual subject shape in their issuer DN
-    //    either way. The RCAC's own RDN still wins when present (exactly what
-    //    `create` always read — the stored scalar is warn-only on mismatch,
+    //    Ours, not rs-matter's: a fabric migrated from matter.js has an RCAC
+    //    whose subject DN legally omits the FabricId RDN, which rs-matter's
+    //    rejects — and the device NOCs it mints must mirror the root's actual
+    //    subject shape in their issuer DN either way. The RCAC's own RDN still
+    //    wins when present (the stored scalar is warn-only on mismatch,
     //    see `identity::install`); the scalar is only the fallback for the
     //    FabricId-less migrated shape, where it equals the fabric id the
     //    controller NOC's subject carries.
@@ -69,29 +65,22 @@ pub(crate) async fn commission<C: Crypto>(
     let mut noc_generator = NocGenerator::create_with_fabric_id(
         ca_key.reference(),
         &ctx.identity.rcac_tlv,
-        &[],
         noc_fabric_id,
         &mut noc_buf,
     )
     .map_err(map_err)?;
-    let mut commissioner_buf = [0u8; MAX_CERT_TLV_LEN];
-    let mut commissioner = Commissioner::new(
-        ctx.matter,
-        &ctx.crypto,
-        ctx.fab_idx,
-        &mut noc_generator,
-        &mut commissioner_buf,
-    );
-    let opts = CommissionOptions {
-        // Mandatory: rs-matter has no PAA-chain verification path yet, and
-        // `false` fails outright. Accepted v1 gap.
-        allow_test_attestation: true,
-        ..CommissionOptions::new()
-    };
 
-    // 3. Phase 1 — ArmFailSafe .. AddNOC over PASE.
-    let phase1 = {
-        let fut = pin!(commissioner.commission(addr, passcode, &opts, req.node_id, VALID_FOREVER));
+    // 3. Phase 1 — ArmFailSafe .. AddNOC over PASE. The device's attestation is
+    //    not verified: rs-matter has no PAA-chain verification path yet. Accepted
+    //    v1 gap.
+    let (_pase, device_fabric_index) = {
+        let fut = pin!(async {
+            let pase = commissioner::PaseSession::establish(ctx, addr, passcode).await?;
+            let fabric_index =
+                commissioner::add_to_fabric(ctx, &pase, &mut noc_generator, req.node_id).await?;
+            // Kept open until commissioning is over, as CHIP does.
+            Ok((pase, fabric_index))
+        });
         let timeout = pin!(Timer::after(Duration::from_secs(COMMISSION_TIMEOUT_SECS)));
         match select(fut, timeout).await {
             Either::First(r) => r.map_err(map_err)?,
@@ -111,7 +100,7 @@ pub(crate) async fn commission<C: Crypto>(
     //    CommissioningComplete.
     //
     //    The two 60s budgets add up to 120s against a failsafe the device armed
-    //    for 60 (`CommissionOptions::new`, `onboard.rs:110`), which
+    //    for 60 (`commissioner::FAIL_SAFE_SECS`), which
     //    `complete_via_case` never re-arms — so a phase 1 that took 55s leaves
     //    phase 2 about 5 useful seconds no matter what its own timeout says. The
     //    two-phase 60s structure is kept deliberately (it is the spike's, and
@@ -119,7 +108,7 @@ pub(crate) async fn commission<C: Crypto>(
     //    has to name the real cause: the user's next action is a retry, which will
     //    hit `BUSY_MESSAGE` until the failsafe finishes rolling back.
     {
-        let fut = pin!(commissioner.complete_via_case(addr, &phase1));
+        let fut = pin!(commissioner::complete_via_case(ctx, addr, req.node_id));
         let timeout = pin!(Timer::after(Duration::from_secs(COMMISSION_TIMEOUT_SECS)));
         match select(fut, timeout).await {
             Either::First(r) => r.map_err(map_err)?,
@@ -145,7 +134,7 @@ pub(crate) async fn commission<C: Crypto>(
     // until the supervisor's first CASE session refreshes it.
     ctx.addrs.borrow_mut().insert(req.node_id, vec![ip_of(&address)]);
 
-    Ok(CommissionOutcome { device_fabric_index: phase1.fabric_index.get(), address })
+    Ok(CommissionOutcome { device_fabric_index: device_fabric_index.get(), address })
 }
 
 /// `(passcode, address)` for the PASE handshake.
@@ -180,7 +169,7 @@ async fn resolve_target<C: Crypto>(
 
     // Through `browse_one` rather than the transport directly, so the wait for the
     // shared browse slot is bounded too — see its doc comment.
-    let (addr, instance) = discovery::browse_one(ctx, &filter, &[], BROWSE_TIMEOUT).await?;
+    let (addr, instance) = discovery::browse_one(ctx, &filter, BROWSE_TIMEOUT).await?;
     tracing::info!("discovered commissionable {instance:016X} at {addr}");
 
     Ok((passcode, addr))
@@ -199,11 +188,11 @@ fn parse_pairing_code(
 ) -> Result<(u32, CommissionableFilter), StackError> {
     if code.starts_with("MT:") {
         let qr = QrPayload::parse(code, qr_buf).map_err(|e| invalid_code("QR code", e))?;
-        Ok((qr.passcode(), qr.commissionable_filter()))
+        Ok((qr.passcode(), CommissionableFilter::for_qr_code(&qr)))
     } else {
         let manual =
             QrPayload::parse_pairing_code(code).map_err(|e| invalid_code("pairing code", e))?;
-        Ok((manual.passcode(), manual.commissionable_filter()))
+        Ok((manual.passcode(), CommissionableFilter::for_pairing_code(&manual)))
     }
 }
 

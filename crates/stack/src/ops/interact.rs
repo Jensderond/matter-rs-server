@@ -15,8 +15,10 @@ use matter_rs_controller::stack_api::{AttributePathSpec, StackError, StackErrorK
 use matter_rs_gen::{Cluster, Cmd};
 use rs_matter::crypto::Crypto;
 use rs_matter::error::{Error, ErrorCode};
-use rs_matter::im::client::{ImClient, TxOutcome};
-use rs_matter::im::{AttrDataTag, AttrPath, CmdDataTag, CmdResp, GenericPath, IMStatusCode};
+use rs_matter::im::{
+    AttrDataTag, AttrPath, CmdDataTag, CmdResp, GenericPath, IMStatusCode, ImClient, TxOutcome,
+};
+use rs_matter::sc::ExchangeInitiator as _;
 use rs_matter::tlv::{TLVElement, TLVTag, TLVWrite, ToTLV};
 use rs_matter::transport::exchange::{Exchange, MAX_EXCHANGE_TX_BUF_SIZE};
 use rs_matter::utils::storage::WriteBuf;
@@ -210,8 +212,8 @@ pub(crate) async fn write_attribute<C: Crypto>(
                         .push()?
                         .path(endpoint, cluster, attribute)?
                         .data(|w| {
-                            TLVElement::new(&encoded)
-                                .to_tlv(&TLVTag::Context(AttrDataTag::Data as u8), w)
+                            Ok(TLVElement::new(&encoded)
+                                .to_tlv(&TLVTag::Context(AttrDataTag::Data as u8), w)?)
                         })?
                         .end()?;
                     sender = entry.end()?.end()?;
@@ -308,8 +310,8 @@ pub(crate) async fn invoke<C: Crypto>(
                         .push()?
                         .path(endpoint, cluster, cmd.code)?
                         .data(|w| {
-                            TLVElement::new(&args)
-                                .to_tlv(&TLVTag::Context(CmdDataTag::Data as u8), w)
+                            Ok(TLVElement::new(&args)
+                                .to_tlv(&TLVTag::Context(CmdDataTag::Data as u8), w)?)
                         })?
                         .end()? // close CmdData
                         .end()? // close InvokeRequests array
@@ -399,7 +401,7 @@ fn encode_command_args(
         Some(fields) => tlv_json::write_json_named(w, &TLVTag::Anonymous, obj, fields, meta),
         None => {
             w.start_struct(&TLVTag::Anonymous)?;
-            w.end_container()
+            Ok(w.end_container()?)
         }
     })
 }
@@ -524,7 +526,7 @@ mod tests {
             w.utf8(&TLVTag::Anonymous, "a")?;
             w.utf8(&TLVTag::Anonymous, "b")?;
             w.end_container()?;
-            w.end_container()
+            Ok(w.end_container()?)
         })
         .expect("build");
 
@@ -532,7 +534,7 @@ mod tests {
             encode_anonymous(|w| {
                 w.start_struct(&TLVTag::Anonymous)?;
                 TLVElement::new(&inner).to_tlv(&TLVTag::Context(CmdDataTag::Data as u8), &mut *w)?;
-                w.end_container()
+                Ok(w.end_container()?)
             })
             .expect("retag")
         };

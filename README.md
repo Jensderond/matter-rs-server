@@ -4,8 +4,8 @@ Rust port of the OHF matterjs-server: a Matter controller daemon speaking the
 python-matter-server-compatible WebSocket API that Home Assistant's Matter
 integration uses.
 
-**Status: running in production.** The Matter stack is rs-matter (pinned to a
-fork of rev `03bc8f2`, see below), all 31 WS commands are implemented, and
+**Status: running in production.** The Matter stack is rs-matter 0.5
+(see below), all 31 WS commands are implemented, and
 commissioning / control / subscriptions / restart persistence are verified end
 to end against a virtual matter.js device and real Wi-Fi and Thread hardware.
 An existing matterjs-server installation can be migrated in place — same
@@ -176,15 +176,15 @@ warning naming the symptom instead. If you see it, the only fix is to delete
 `server.json` and re-commission every node — a deliberate, destructive operator
 decision.
 
-### The rs-matter fork pin
+### Roots without a FabricId
 
-`crates/stack` pins `github.com/Jensderond/rs-matter` (branch
-`noc-issuer-dn-mirroring` = upstream `03bc8f2` + one additive commit). The
-commit adds what migrated matter.js fabrics need: matter.js roots carry no
-FabricId RDN in the RCAC subject, so the fork adds
-`RcacGenerator::generate_without_fabric_id` and a `NocGenerator` entry point
-that mirrors the issuer DN from the actual RCAC instead of assuming the
-FabricId is present. Both are candidates for an upstream PR.
+`crates/stack` uses the released `rs-matter`, unpatched. Migrated matter.js
+fabrics need one thing it lacks: their root carries no FabricId RDN in its
+subject, which rs-matter's `NocGenerator` refuses. `crates/stack/src/noc.rs`
+mints certificates for them on rs-matter's public `CertGenerator`, mirroring the
+root's actual subject in the issuer DN. As rs-matter's `Commissioner` takes no
+other generator than its own, `ops/commissioner.rs` runs the commissioning steps
+itself. Both can go once rs-matter accepts such a root.
 
 ## Deployment notes
 

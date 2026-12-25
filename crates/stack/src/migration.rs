@@ -9,7 +9,7 @@
 use matter_rs_controller::stack_api::{StackError, StackErrorKind};
 use matter_rs_controller::storage::{ServerIdentity, IDENTITY_VERSION};
 
-use rs_matter::cert::gen::VALID_FOREVER;
+use rs_matter::cert::gen::{encode_serial_asn1, VALID_FOREVER};
 use rs_matter::cert::{CertRef, MAX_CERT_TLV_AND_ASN1_LEN};
 use rs_matter::crypto::{
     default_crypto, CanonAeadKeyRef, CanonPkcSecretKey, Crypto, SecretKey, SigningSecretKey,
@@ -18,9 +18,9 @@ use rs_matter::dm::clusters::time_sync::UtcTime;
 use rs_matter::dm::devices::test::DAC_PRIVKEY;
 use rs_matter::fabric::Fabrics;
 use rs_matter::group_keys::KeySet;
-use rs_matter::onboard::noc::NocGenerator;
 use rs_matter::tlv::TLVElement;
 
+use crate::noc::NocGenerator;
 use crate::tlv_json::MATTER_EPOCH_OFFSET_S;
 
 /// Map an rs-matter error to the crate-boundary type. `Error::{e}` and never
@@ -38,7 +38,7 @@ pub fn identity_from_preserved_ca(
     node_id: u64,
     ipk_epoch_key: &[u8],
 ) -> Result<ServerIdentity, StackError> {
-    let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
+    let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
 
     // Fail fast on self-inconsistency: a FabricId RDN in the RCAC's subject
     // must agree with the requested fabric id, or self-check 1 would fail
@@ -91,16 +91,15 @@ pub fn identity_from_preserved_ca(
         .map_err(|e| sdk_err("serialising the controller key", e))?;
 
     let mut noc_buf = [0u8; MAX_CERT_TLV_AND_ASN1_LEN];
-    // `create_with_fabric_id`, not `create`: the plain constructor demands a
-    // FabricId RDN of the RCAC's subject, which migrated matter.js roots do
-    // not carry. This one takes the id from the caller (validated against the
+    // Ours, not rs-matter's: that one demands a FabricId RDN of the RCAC's
+    // subject, which migrated matter.js roots do not carry. This one takes the id from the caller (validated against the
     // RDN when present) and mints NOCs whose issuer DN mirrors the root's
     // actual subject shape — which is what devices validate against.
     let mut noc_gen =
-        NocGenerator::create_with_fabric_id(ca_key.reference(), rcac_tlv, &[], fabric_id, &mut noc_buf)
+        NocGenerator::create_with_fabric_id(ca_key.reference(), rcac_tlv, fabric_id, &mut noc_buf)
             .map_err(|e| sdk_err("preparing the NOC generator over the preserved CA", e))?;
     let controller_noc = noc_gen
-        .generate(&crypto, csr, node_id, &[], VALID_FOREVER)
+        .generate(&crypto, csr, node_id, VALID_FOREVER)
         .map_err(|e| sdk_err("minting the controller NOC", e))?;
 
     // Compressed fabric id through the exact code path the server boots with
@@ -144,7 +143,7 @@ pub fn identity_from_preserved_ca(
 /// Self-check 2's substance: the stored controller NOC verifies against the
 /// stored RCAC, and its subject node id equals `controller_node_id`.
 pub fn verify_identity(id: &ServerIdentity) -> Result<(), StackError> {
-    let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
+    let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
     let noc = CertRef::new(TLVElement::new(&id.controller_noc_tlv));
     let rcac = CertRef::new(TLVElement::new(&id.rcac_tlv));
 
@@ -184,7 +183,7 @@ pub fn derive_operational_ipk(
     ipk_epoch_key: &[u8],
     compressed_fabric_id: u64,
 ) -> Result<Vec<u8>, StackError> {
-    let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
+    let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
     let epoch = CanonAeadKeyRef::try_new(ipk_epoch_key)
         .map_err(|e| sdk_err("ipk_epoch_key is not a 16-byte AEAD key", e))?;
     let mut keys = KeySet::new();
@@ -214,7 +213,7 @@ pub fn rcac_serial_is_der_canonical(rcac_tlv: &[u8]) -> Result<bool, StackError>
 /// Fixture/test helper: a fresh CA in exactly the preserved shape the tool
 /// reads out of a matter.js store — `(ca_private_key, rcac_tlv)`.
 pub fn generate_ca(fabric_id: u64) -> Result<(Vec<u8>, Vec<u8>), StackError> {
-    let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
+    let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
     let (ca_key, rcac) = crate::identity::generate_usable_rcac(&crypto, fabric_id)
         .map_err(|e| sdk_err("generating a CA", e))?;
     Ok((ca_key.access().to_vec(), rcac))
@@ -223,20 +222,13 @@ pub fn generate_ca(fabric_id: u64) -> Result<(Vec<u8>, Vec<u8>), StackError> {
 /// Fixture/test helper: a fresh CA in the **matter.js shape** — subject DN
 /// carries the RCAC id but **no FabricId RDN** (spec-legal, and what every
 /// real migrated store holds; verified in matter.js v0.17.9's
-/// `CertificateAuthority.ts`). Unlike [`generate_ca`] the serial number is a
-/// single draw, not redrawn until DER-canonical — matter.js roots are random
-/// draws too, so this is the faithful shape for migration fixtures (the
-/// server's boot-time serial warning is expected and harmless for them).
+/// `CertificateAuthority.ts`).
 pub fn generate_ca_without_fabric_id() -> Result<(Vec<u8>, Vec<u8>), StackError> {
-    use rs_matter::onboard::cac::RcacGenerator;
-
-    let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
-    let mut buf = [0u8; MAX_CERT_TLV_AND_ASN1_LEN];
-    let mut gen = RcacGenerator::new(&mut buf);
-    let (ca_key, rcac) = gen
-        .generate_without_fabric_id(&crypto, VALID_FOREVER)
+    let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
+    let serial = encode_serial_asn1(rand::random());
+    let (ca_key, rcac) = crate::noc::generate_rcac(&crypto, &serial, None, VALID_FOREVER)
         .map_err(|e| sdk_err("generating a FabricId-less CA", e))?;
-    Ok((ca_key.access().to_vec(), rcac.to_vec()))
+    Ok((ca_key.access().to_vec(), rcac))
 }
 
 #[cfg(test)]
@@ -302,7 +294,7 @@ mod tests {
         assert_eq!(ours.len(), 16);
         assert_ne!(ours, EPOCH_KEY.to_vec());
 
-        let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
+        let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
         let mut fabrics = Fabrics::new();
         let fabric = fabrics
             .add(
@@ -348,7 +340,7 @@ mod tests {
     ///
     /// The real matter.js root shape (subject DN: RCAC id only, no FabricId)
     /// must mint a complete, verifiable identity — this was the migration's
-    /// one confirmed blocker, fixed by the rs-matter fork's
+    /// one confirmed blocker, fixed by `crate::noc`'s
     /// `create_with_fabric_id` + issuer-DN mirroring.
     #[test]
     fn a_fabricid_less_matterjs_rcac_mints_a_verifiable_identity() {

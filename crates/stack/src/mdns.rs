@@ -109,7 +109,7 @@ pub(crate) async fn run_builtin_mdns<C: Crypto>(
         .run(
             &socket,
             &socket,
-            &Host { hostname: HOSTNAME, ip: ipv4_addr, ipv6: ipv6_addr },
+            &Host { hostname: HOSTNAME, ip: ipv4_addr, ipv6: &[ipv6_addr] },
             Some(ipv4_addr),
             Some(interface),
             matter,

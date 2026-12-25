@@ -224,14 +224,14 @@ pub fn write_json<W: TLVWrite>(w: &mut W, tag: &TLVTag, v: &Value, hint: Option<
     match hint {
         Some(h) if h.is_list => {
             if v.is_null() {
-                return w.null(tag);
+                return Ok(w.null(tag)?);
             }
             let items = v.as_array().ok_or_else(invalid)?;
             w.start_array(tag)?;
             for item in items {
                 write_json(w, &TLVTag::Anonymous, item, Some(TypeHint { is_list: false, ..h }))?;
             }
-            w.end_container()
+            Ok(w.end_container()?)
         }
         Some(h) => write_hinted(w, tag, v, &h),
         None => write_heuristic(w, tag, v),
@@ -301,12 +301,12 @@ where
     for (ctx, (hint, v)) in sorted {
         write_json(w, &TLVTag::Context(ctx), v, hint)?;
     }
-    w.end_container()
+    Ok(w.end_container()?)
 }
 
 fn write_hinted<W: TLVWrite>(w: &mut W, tag: &TLVTag, v: &Value, h: &TypeHint<'_>) -> Result<(), Error> {
     if v.is_null() {
-        return w.null(tag); // struct members were vetted by `omits_null`
+        return Ok(w.null(tag)?); // struct members were vetted by `omits_null`
     }
     match base_type(h.ty) {
         Some(base) => write_base(w, tag, v, base),
@@ -316,7 +316,7 @@ fn write_hinted<W: TLVWrite>(w: &mut W, tag: &TLVTag, v: &Value, h: &TypeHint<'_
         None => match h.cluster.and_then(|c| c.find_struct(h.ty).map(|nested| (nested, c))) {
             Some((nested, cluster)) => write_hinted_struct(w, tag, v, nested, cluster),
             // Enums and bitmaps are integers, so `1.0` must not become a TLV float.
-            None if v.is_f64() => w.u64(tag, as_unsigned(v)?),
+            None if v.is_f64() => Ok(w.u64(tag, as_unsigned(v)?)?),
             None => write_heuristic(w, tag, v),
         },
     }
@@ -324,7 +324,7 @@ fn write_hinted<W: TLVWrite>(w: &mut W, tag: &TLVTag, v: &Value, h: &TypeHint<'_
 
 fn write_base<W: TLVWrite>(w: &mut W, tag: &TLVTag, v: &Value, base: Base) -> Result<(), Error> {
     match base {
-        Base::Bool => w.bool(tag, v.as_bool().ok_or_else(invalid)?),
+        Base::Bool => Ok(w.bool(tag, v.as_bool().ok_or_else(invalid)?)?),
         Base::Single => {
             let n = as_f64(v)?;
             let narrowed = n as f32;
@@ -333,14 +333,14 @@ fn write_base<W: TLVWrite>(w: &mut W, tag: &TLVTag, v: &Value, base: Base) -> Re
             if !narrowed.is_finite() {
                 return Err(invalid());
             }
-            w.f32(tag, narrowed)
+            Ok(w.f32(tag, narrowed)?)
         }
-        Base::Double => w.f64(tag, as_f64(v)?),
-        Base::Utf8 => w.utf8(tag, v.as_str().ok_or_else(invalid)?),
+        Base::Double => Ok(w.f64(tag, as_f64(v)?)?),
+        Base::Utf8 => Ok(w.utf8(tag, v.as_str().ok_or_else(invalid)?)?),
         Base::Octets => {
             let raw = base64::engine::general_purpose::STANDARD
                 .decode(v.as_str().ok_or_else(invalid)?).map_err(|_| invalid())?;
-            w.str(tag, &raw)
+            Ok(w.str(tag, &raw)?)
         }
         Base::Unsigned(bytes) => write_unsigned(w, tag, v, bytes),
         Base::Signed(bytes) => write_signed(w, tag, v, bytes),
@@ -361,21 +361,21 @@ fn write_hinted_struct<W: TLVWrite>(w: &mut W, tag: &TLVTag, v: &Value, nested: 
 
 fn write_heuristic<W: TLVWrite>(w: &mut W, tag: &TLVTag, v: &Value) -> Result<(), Error> {
     match v {
-        Value::Null => w.null(tag),
-        Value::Bool(b) => w.bool(tag, *b),
+        Value::Null => Ok(w.null(tag)?),
+        Value::Bool(b) => Ok(w.bool(tag, *b)?),
         // rs-matter's u64/i64 writers already narrow to the minimal TLV width.
         Value::Number(n) => match (n.as_u64(), n.as_i64()) {
-            (Some(u), _) => w.u64(tag, u),
-            (None, Some(i)) => w.i64(tag, i),
-            _ => w.f64(tag, n.as_f64().ok_or_else(invalid)?),
+            (Some(u), _) => Ok(w.u64(tag, u)?),
+            (None, Some(i)) => Ok(w.i64(tag, i)?),
+            _ => Ok(w.f64(tag, n.as_f64().ok_or_else(invalid)?)?),
         },
-        Value::String(s) => w.utf8(tag, s),
+        Value::String(s) => Ok(w.utf8(tag, s)?),
         Value::Array(items) => {
             w.start_array(tag)?;
             for item in items {
                 write_json(w, &TLVTag::Anonymous, item, None)?;
             }
-            w.end_container()
+            Ok(w.end_container()?)
         }
         Value::Object(obj) => write_tag_based_struct(w, tag, obj, None),
     }
@@ -400,9 +400,9 @@ fn write_tag_based_struct<W: TLVWrite>(w: &mut W, tag: &TLVTag, obj: &Map<String
 fn write_unsigned<W: TLVWrite>(w: &mut W, tag: &TLVTag, v: &Value, bytes: u8) -> Result<(), Error> {
     let n = as_unsigned(v)?;
     match bytes {
-        1 => w.u8(tag, u8::try_from(n).map_err(|_| invalid())?),
-        2 => w.u16(tag, u16::try_from(n).map_err(|_| invalid())?),
-        4 => w.u32(tag, u32::try_from(n).map_err(|_| invalid())?),
+        1 => Ok(w.u8(tag, u8::try_from(n).map_err(|_| invalid())?)?),
+        2 => Ok(w.u16(tag, u16::try_from(n).map_err(|_| invalid())?)?),
+        4 => Ok(w.u32(tag, u32::try_from(n).map_err(|_| invalid())?)?),
         // int24u/int40u/int48u/int56u have no TLV type of their own: range-check
         // the odd width here, then let the u64 writer narrow to the smallest
         // standard width that fits.
@@ -410,26 +410,26 @@ fn write_unsigned<W: TLVWrite>(w: &mut W, tag: &TLVTag, v: &Value, bytes: u8) ->
             if n >= 1u64 << (bytes as u32 * 8) {
                 return Err(invalid());
             }
-            w.u64(tag, n)
+            Ok(w.u64(tag, n)?)
         }
-        _ => w.u64(tag, n),
+        _ => Ok(w.u64(tag, n)?),
     }
 }
 
 fn write_signed<W: TLVWrite>(w: &mut W, tag: &TLVTag, v: &Value, bytes: u8) -> Result<(), Error> {
     let n = as_signed(v)?;
     match bytes {
-        1 => w.i8(tag, i8::try_from(n).map_err(|_| invalid())?),
-        2 => w.i16(tag, i16::try_from(n).map_err(|_| invalid())?),
-        4 => w.i32(tag, i32::try_from(n).map_err(|_| invalid())?),
+        1 => Ok(w.i8(tag, i8::try_from(n).map_err(|_| invalid())?)?),
+        2 => Ok(w.i16(tag, i16::try_from(n).map_err(|_| invalid())?)?),
+        4 => Ok(w.i32(tag, i32::try_from(n).map_err(|_| invalid())?)?),
         3 | 5 | 6 | 7 => {
             let limit = 1i64 << (bytes as u32 * 8 - 1);
             if !(-limit..limit).contains(&n) {
                 return Err(invalid());
             }
-            w.i64(tag, n)
+            Ok(w.i64(tag, n)?)
         }
-        _ => w.i64(tag, n),
+        _ => Ok(w.i64(tag, n)?),
     }
 }
 

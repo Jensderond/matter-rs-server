@@ -33,16 +33,14 @@ use matter_rs_controller::stack_api::{
 use matter_rs_controller::stack_api::AttributePathSpec;
 
 use rs_matter::crypto::{default_crypto, Crypto};
-use rs_matter::dm::clusters::net_comm::{DummyNetworks, NetworkType};
 use rs_matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
-use rs_matter::dm::networks::wireless::NoopWirelessNetCtl;
 use rs_matter::dm::{EmptyHandler, Node};
 use rs_matter::error::{Error, ErrorCode};
 use rs_matter::im::{InteractionModel, InteractionModelState};
 use rs_matter::persist::DirKvBlobStore;
 use rs_matter::respond::Responder;
-use rs_matter::transport::exchange::MatterBuffers;
 use rs_matter::transport::network::NoNetwork;
+use rs_matter::transport::MatterBuffers;
 use rs_matter::utils::init::InitMaybeUninit;
 use rs_matter::Matter;
 
@@ -158,7 +156,7 @@ pub(crate) const SECOND_STACK_MESSAGE: &str =
 // enclosing stack frame.
 static MATTER: StaticCell<Matter<'static>> = StaticCell::new();
 static IM_BUFFERS: StaticCell<MatterBuffers> = StaticCell::new();
-static IM_STATE: StaticCell<InteractionModelState<DummyNetworks>> = StaticCell::new();
+static IM_STATE: StaticCell<InteractionModelState> = StaticCell::new();
 
 /// All-or-nothing gate over the three cells above.
 ///
@@ -178,7 +176,7 @@ static STACK_CLAIMED: AtomicBool = AtomicBool::new(false);
 fn claim_statics() -> Option<(
     &'static Matter<'static>,
     &'static MatterBuffers,
-    &'static InteractionModelState<DummyNetworks>,
+    &'static InteractionModelState,
 )> {
     if STACK_CLAIMED.swap(true, Ordering::SeqCst) {
         return None;
@@ -200,7 +198,7 @@ fn claim_statics() -> Option<(
         0,
     ));
     let buffers = IM_BUFFERS.try_uninit()?.init_with(MatterBuffers::init());
-    let im_state = IM_STATE.try_init(InteractionModelState::new(DummyNetworks))?;
+    let im_state = IM_STATE.try_init(InteractionModelState::new())?;
 
     Some((matter, buffers, im_state))
 }
@@ -231,7 +229,7 @@ pub(crate) fn run_stack(
         Err(e) => tracing::debug!("could not read the local socket address: {e}"),
     }
 
-    let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
+    let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
 
     // CASE-resumption records (and, in principle, fabric blobs — but the fabric
     // slots stay empty by design: `server.json` owns the identity).
@@ -282,7 +280,6 @@ pub(crate) fn run_stack(
         buffers,
         (Node::new(&[]), EmptyHandler),
         matter.kv(kv.clone()),
-        NoopWirelessNetCtl::new(NetworkType::Ethernet),
         ReportSink(ctx.clone()),
         im_state,
     );
@@ -563,12 +560,9 @@ async fn handle_request<C: Crypto>(ctx: Rc<StackCtx<C>>, req: StackRequest) {
             let _ = reply.send(ops::fabrics::update_fabric_label(&ctx, &label).await);
         }
         StackRequest::NodeAddresses { node_id, reply } => {
-            // The address cache only. Merging the peer addresses of the node's
-            // live CASE sessions is not possible at this rev: `MatterState`
-            // exposes `fabrics` but keeps `sessions` private
-            // (`rs-matter-ref/rs-matter/src/lib.rs:771`), so there is no way to
-            // reach `Session::get_peer_addr` from outside the crate. Not a real
-            // gap — the controller merges the addresses cached on the node record
+            // The address cache only, not the peer addresses of the node's live
+            // CASE sessions (`MatterState::sessions`). Not a real gap — the
+            // controller merges the addresses cached on the node record
             // into whatever this returns.
             let addrs = ctx.addrs.borrow().get(&node_id).cloned().unwrap_or_default();
             let _ = reply.send(Ok(addrs));

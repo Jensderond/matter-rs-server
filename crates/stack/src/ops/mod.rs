@@ -2,6 +2,7 @@
 //! thread and takes `&StackCtx` as its first argument.
 
 pub(crate) mod commission;
+mod commissioner;
 pub(crate) mod discovery;
 pub(crate) mod fabrics;
 pub(crate) mod interact;
@@ -58,7 +59,7 @@ mod tests {
         let v4 = Address::Udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 5540));
         assert_eq!(addr_to_string(&v4), "192.168.1.50:5540");
 
-        // What `Transport::browse_commissionable` builds for a link-local peer:
+        // What `Transport::resolve_commissionable_addrs` builds for a link-local peer:
         // a scoped IPv6 socket address.
         let v6 = Address::Udp(SocketAddr::V6(SocketAddrV6::new(
             Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),

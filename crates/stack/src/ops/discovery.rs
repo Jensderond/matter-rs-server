@@ -1,12 +1,10 @@
 //! Commissionable-device discovery (`discover` / `discover_commissionable_nodes`),
 //! plus the bounded single-browse primitive the commissioning flow shares.
 //!
-//! rs-matter's `Transport::browse_commissionable` is deliberately
-//! single-result: it parks one browse request in a rendezvous slot and returns
-//! the *first* advertisement matching the filter and not in `exclude`
-//! (`rs-matter-ref/rs-matter/src/transport.rs:494`). Enumerating a whole network
-//! therefore means calling it repeatedly, feeding back every instance already
-//! seen, until it reports `NotFound`.
+//! rs-matter's `Transport::browse` listens for a whole window and then reports
+//! the *instance ids* of what it heard; the address of each takes a resolve of
+//! its own. Finding devices therefore means browsing in short windows until there
+//! is something new, and resolving that.
 
 use core::pin::pin;
 
@@ -14,18 +12,34 @@ use embassy_futures::select::{select, Either};
 use embassy_time::{Duration, Instant, Timer};
 use matter_rs_controller::stack_api::{DiscoveredDevice, StackError, StackErrorKind};
 use rs_matter::crypto::Crypto;
-use rs_matter::transport::network::mdns::CommissionableFilter;
+use rs_matter::error::{Error, ErrorCode};
+use rs_matter::transport::network::mdns::{
+    CommissionableFilter, MdnsBrowseMatch, MdnsBrowseQuery,
+};
 use rs_matter::transport::network::Address;
 
 use crate::ctx::{map_err, StackCtx};
 use crate::ops::addr_to_string;
 
-/// Hard cap on one sweep, dictated by rs-matter rather than chosen: the
-/// exclude list is a `heapless::Vec` of `MAX_BROWSE_EXCLUDE = 6`
-/// (`rs-matter-ref/rs-matter/src/transport/network/mdns.rs:745`, `pub(crate)` so
-/// it cannot be referenced), and a 7th id makes `browse_commissionable` fail
-/// with `ResourceExhausted` instead of browsing.
+/// Hard cap on one sweep. It dates from an rs-matter whose browse could not
+/// exclude more devices than this; the current one has no such limit.
 const MAX_SWEEP: usize = 6;
+
+/// How long one browse listens before what it heard is looked at.
+///
+/// rs-matter reports nothing earlier, so this is also the least a discovery
+/// takes. It has to exceed a second: a responder must not multicast a record
+/// again within one (RFC 6762 §6), so it ignores a resolve that comes sooner
+/// after the answer to the browse. The rest is for that answer to arrive.
+const BROWSE_WINDOW: Duration = Duration::from_millis(1500);
+
+/// How long to wait for one resolve.
+///
+/// Shorter than rs-matter's own 5s, as it asks only once: when somebody else's
+/// query made the device answer just before ours, it ignores ours too, and the
+/// next window has to ask again. Includes waiting for the single resolve slot,
+/// which the lookup of a node that is offline holds for 5s.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) async fn browse<C: Crypto>(
     ctx: &StackCtx<C>,
@@ -37,7 +51,7 @@ pub(crate) async fn browse<C: Crypto>(
 
     // `timeout_ms` bounds the whole sweep, not each browse in it. Deriving every
     // per-call budget from what is left of this deadline is what enforces that:
-    // `browse_one` is hard-bounded by the value it is given, so N iterations can
+    // `browse_new` is hard-bounded by the value it is given, so N iterations can
     // never together outlast the deadline. Without it, `timeout_ms` applied
     // per-iteration and a 3s request could take 21s over six slow devices.
     let deadline = deadline_after(Instant::now(), Duration::from_millis(u64::from(timeout_ms)));
@@ -45,12 +59,11 @@ pub(crate) async fn browse<C: Crypto>(
     let mut sweep = Sweep::default();
     loop {
         if sweep.is_full() {
-            // Cannot be raised: `MAX_BROWSE_EXCLUDE` is rs-matter's limit. Say so,
-            // because someone setting up seven devices otherwise sees six with no
-            // hint that the list was cut.
+            // Say so, because someone setting up seven devices otherwise sees
+            // six with no hint that the list was cut.
             tracing::info!(
-                "commissionable browse stopped at {MAX_SWEEP} devices (rs-matter's exclude-list \
-                 limit); any further devices are not reported"
+                "commissionable browse stopped at {MAX_SWEEP} devices; any further devices are \
+                 not reported"
             );
             break;
         }
@@ -64,55 +77,136 @@ pub(crate) async fn browse<C: Crypto>(
             break;
         }
 
-        match browse_one(ctx, &filter, sweep.exclude(), remaining).await {
-            Ok((addr, instance)) => sweep.push(&addr_to_string(&addr), instance),
-            Err(e) => {
-                // Degrade rather than fail: the devices already found are useful,
-                // and the common terminator is the browse simply timing out with
-                // nothing new to report.
-                report_sweep_end(&e, sweep.len());
-                break;
-            }
+        // Pushed whatever the outcome: a browse that ran out of time in the middle
+        // of resolving still found the devices before that.
+        let mut found = Vec::new();
+        let result = browse_new(
+            ctx,
+            &filter,
+            sweep.exclude(),
+            MAX_SWEEP - sweep.len(),
+            remaining,
+            &mut found,
+        )
+        .await;
+        for (addr, instance) in found {
+            sweep.push(&addr_to_string(&addr), instance);
+        }
+
+        if let Err(e) = result {
+            // Degrade rather than fail: the devices already found are useful,
+            // and the common terminator is the browse simply timing out with
+            // nothing new to report.
+            report_sweep_end(&e, sweep.len());
+            break;
         }
     }
 
     Ok(sweep.into_devices())
 }
 
-/// `browse_commissionable` under an outer wall-clock bound.
-///
-/// The bound is not redundant with the primitive's own `timeout_ms`: acquiring
-/// the single browse rendezvous slot is a bare, *untimed* `wait(..).await`
-/// (`rs-matter-ref/rs-matter/src/transport.rs:505-518`) and `timeout_ms` only
-/// arms once the slot is held. A `commission` sitting in its 30s browse can
-/// therefore park a concurrent `discover` for 30s before that caller's own budget
-/// even starts — which would make this the one transport operation in the crate
-/// with no upper bound at all (`ctx.rs`, `with_timeout`).
+/// The first device matching `filter`, or `NodeUnreachable` when none turned up
+/// within `budget`.
 pub(crate) async fn browse_one<C: Crypto>(
     ctx: &StackCtx<C>,
     filter: &CommissionableFilter,
-    exclude: &[u64],
     budget: Duration,
 ) -> Result<(Address, u64), StackError> {
+    let mut found = Vec::new();
+    browse_new(ctx, filter, &[], 1, budget, &mut found).await?;
+    // `Ok` means at least one was found.
+    found.pop().ok_or_else(|| map_err(ErrorCode::NotFound.into()))
+}
+
+/// Browse until a device not in `exclude` turns up, and append its address and
+/// instance id to `found` — along with those of any others heard at the same
+/// time, up to `limit`.
+///
+/// The outer bound is not redundant with the deadline [`browse_until_found`]
+/// keeps: acquiring the single browse rendezvous slot is a bare, *untimed* wait
+/// inside `Transport::browse`. A `commission` sitting in its 30s browse can
+/// therefore park a concurrent `discover` for as long as one of its windows, and
+/// without the bound this would be the one transport operation in the crate with
+/// no upper bound at all (`ctx.rs`, `with_timeout`).
+async fn browse_new<C: Crypto>(
+    ctx: &StackCtx<C>,
+    filter: &CommissionableFilter,
+    exclude: &[u64],
+    limit: usize,
+    budget: Duration,
+    found: &mut Vec<(Address, u64)>,
+) -> Result<(), StackError> {
     // The outer timer is derived from the same `ms` as the inner budget rather than
     // from `budget` directly, so the two are always comparable.
     let ms = budget_ms(budget);
-    let inner = inner_budget_ms(ms);
-    let fut = pin!(ctx.matter.transport().browse_commissionable(filter, exclude, inner));
+    let inner = Duration::from_millis(u64::from(inner_budget_ms(ms)));
+    let fut = pin!(browse_until_found(ctx, filter, exclude, limit, inner, found));
     let timer = pin!(Timer::after(Duration::from_millis(u64::from(ms))));
 
     match select(fut, timer).await {
         Either::First(r) => r.map_err(map_err),
-        // Reachable only when the slot was contended for at least the margin
-        // `inner_budget_ms` shaves off — see there for why that is what makes this
-        // arm's message true rather than merely plausible.
         Either::Second(()) => Err(StackError::new(
             StackErrorKind::Timeout,
             format!(
-                "mDNS browse timed out after {ms}ms without getting a turn (another discovery or \
-                 commissioning was holding the browse slot)"
+                "mDNS browse timed out after {ms}ms without getting a turn (another discovery, \
+                 commissioning or node lookup was holding the mDNS slot)"
             ),
         )),
+    }
+}
+
+/// The loop behind [`browse_new`]; `NotFound` once `budget` is spent.
+async fn browse_until_found<C: Crypto>(
+    ctx: &StackCtx<C>,
+    filter: &CommissionableFilter,
+    exclude: &[u64],
+    limit: usize,
+    budget: Duration,
+    found: &mut Vec<(Address, u64)>,
+) -> Result<(), Error> {
+    let transport = ctx.matter.transport();
+    let query = MdnsBrowseQuery::Commissionable(filter.clone());
+    let deadline = deadline_after(Instant::now(), budget);
+
+    loop {
+        let window = remaining_budget(deadline, Instant::now()).min(BROWSE_WINDOW);
+        if window.as_millis() == 0 {
+            return Err(ErrorCode::NotFound.into());
+        }
+
+        let mut ids = Vec::new();
+        transport
+            .browse(&query, window.as_millis() as u32, |m| {
+                if let MdnsBrowseMatch::Commissionable { id } = m {
+                    if !exclude.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            })
+            .await?;
+
+        for id in ids {
+            // One that does not resolve must not hide the others; the next window
+            // finds it again.
+            let timeout = remaining_budget(deadline, Instant::now()).min(RESOLVE_TIMEOUT);
+            let resolve = pin!(transport.resolve_commissionable_addrs(id));
+            match select(resolve, Timer::after(timeout)).await {
+                Either::First(Ok(addrs)) => found.extend(addrs.first().map(|addr| (*addr, id))),
+                Either::First(Err(e)) => {
+                    tracing::debug!("commissionable {id:016X} did not resolve: Error::{e}");
+                }
+                Either::Second(()) => {
+                    tracing::debug!("commissionable {id:016X} did not resolve in time");
+                }
+            }
+            if found.len() >= limit {
+                break;
+            }
+        }
+
+        if !found.is_empty() {
+            return Ok(());
+        }
     }
 }
 
@@ -121,15 +215,12 @@ pub(crate) async fn browse_one<C: Crypto>(
 /// never eats it, small enough to be invisible in a 30s browse.
 const SLOT_MARGIN_MS: u32 = 100;
 
-/// The budget to hand `browse_commissionable`, given the caller's.
+/// The budget to hand [`browse_until_found`], given the caller's.
 ///
-/// It must be *strictly shorter* than the outer timer's. rs-matter arms the
-/// browse's own timeout only after winning the rendezvous slot
-/// (`rs-matter-ref/rs-matter/src/transport.rs:520-552`), so with equal budgets the
-/// outer timer — already running while the slot is acquired — always fires first,
-/// and every ordinary "nothing is advertising" came back to the client as
-/// `NodeNotResolving` with "another discovery or commissioning was holding the
-/// browse slot". Which is how a first e2e run against a wedged virtual device
+/// It must be *strictly shorter* than the outer timer's. With equal budgets the
+/// outer timer can fire first, and then an ordinary "nothing is advertising" comes
+/// back to the client as `NodeNotResolving` with "another discovery or
+/// commissioning was holding the browse slot". Which is how a first e2e run against a wedged virtual device
 /// reported a contended slot on an otherwise idle stack.
 ///
 /// Shaving the margin off makes the inner call win whenever it did get the slot
@@ -228,7 +319,6 @@ impl Sweep {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rs_matter::error::ErrorCode;
 
     /// Every found instance must be fed back as an exclusion, otherwise the very
     /// next browse returns the same device and the sweep never advances.
@@ -251,8 +341,6 @@ mod tests {
         assert_eq!(names, ["000000000000ABCD", "FFFFFFFFFFFFFFFF"]);
     }
 
-    /// The cap is rs-matter's `MAX_BROWSE_EXCLUDE`, not a preference: a 7th
-    /// exclusion turns the next browse into `ResourceExhausted`.
     #[test]
     fn the_sweep_stops_at_the_exclude_list_capacity() {
         let mut s = Sweep::default();

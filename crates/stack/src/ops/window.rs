@@ -14,7 +14,7 @@
 use base64::Engine as _;
 use matter_rs_controller::stack_api::{AttributePathSpec, StackError, WindowInfo};
 use rs_matter::crypto::{
-    Crypto, CryptoSensitive, CryptoSensitiveRef, EcPoint as _, EcScalar as _, PbKdf as _, RngCore,
+    Crypto, CryptoSensitive, CryptoSensitiveRef, EcPoint as _, EcScalar as _, PbKdf as _, Rng,
     EC_CANON_POINT_LEN, EC_CANON_SCALAR_LEN, UINT320_CANON_LEN,
 };
 use rs_matter::error::Error;
@@ -126,7 +126,7 @@ pub(crate) async fn open_window<C: Crypto>(
 /// 20-attempt device-side lockout, so rejection sampling would buy nothing
 /// measurable. The discriminator reduction is *exactly* uniform — it draws over
 /// 2^16, which is 16 × 4096.
-fn generate_window_secrets<R: RngCore>(rng: &mut R) -> (u32, u16, [u8; SALT_LEN]) {
+fn generate_window_secrets<R: Rng>(rng: &mut R) -> (u32, u16, [u8; SALT_LEN]) {
     let passcode = loop {
         let mut b = [0u8; 4];
         rng.fill_bytes(&mut b);
@@ -287,7 +287,7 @@ fn passcode_is_legal(passcode: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rs_matter::crypto::default_crypto;
+    use rs_matter::crypto::{default_crypto, TryRng};
     use rs_matter::dm::devices::test::DAC_PRIVKEY;
 
     /// An RNG that hands out scripted bytes, then zeros. Enough to drive
@@ -303,30 +303,28 @@ mod tests {
         }
     }
 
-    impl RngCore for ScriptedRng {
-        fn next_u32(&mut self) -> u32 {
+    impl TryRng for ScriptedRng {
+        type Error = core::convert::Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
             let mut b = [0u8; 4];
             self.fill_bytes(&mut b);
-            u32::from_le_bytes(b)
+            Ok(u32::from_le_bytes(b))
         }
 
-        fn next_u64(&mut self) -> u64 {
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
             let mut b = [0u8; 8];
             self.fill_bytes(&mut b);
-            u64::from_le_bytes(b)
+            Ok(u64::from_le_bytes(b))
         }
 
-        fn fill_bytes(&mut self, dest: &mut [u8]) {
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
             dest.fill(0);
             if let Some(chunk) = self.chunks.get(self.at) {
                 let n = chunk.len().min(dest.len());
                 dest[..n].copy_from_slice(&chunk[..n]);
             }
             self.at += 1;
-        }
-
-        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
-            self.fill_bytes(dest);
             Ok(())
         }
     }
@@ -351,7 +349,7 @@ mod tests {
     /// Python) before being pinned here, so three implementations agree on it.
     #[test]
     fn matches_the_published_chip_test_verifier() {
-        let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
+        let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
         let v = compute_pase_verifier(&crypto, 20_202_021, 1_000, b"SPAKE2P Key Salt")
             .expect("verifier");
         assert_eq!(
@@ -366,7 +364,7 @@ mod tests {
     /// up as a failure rather than as a device that silently rejects PASE.
     #[test]
     fn verifier_is_pinned_at_the_production_parameters() {
-        let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
+        let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
         let salt: [u8; SALT_LEN] = core::array::from_fn(|i| i as u8);
         let v = compute_pase_verifier(&crypto, 12_345_679, PAKE_ITERATIONS, &salt)
             .expect("verifier");
@@ -382,7 +380,7 @@ mod tests {
     /// bytes, so a wrong split would be rejected by the device, not by us.
     #[test]
     fn verifier_is_a_32_byte_scalar_followed_by_a_65_byte_point() {
-        let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
+        let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
         let salt = [7u8; SALT_LEN];
         let v = compute_pase_verifier(&crypto, 1, PAKE_ITERATIONS, &salt).expect("verifier");
         assert_eq!(v.len(), 97);
@@ -397,7 +395,7 @@ mod tests {
     /// device, and PASE would then fail with no diagnostic.
     #[test]
     fn every_parameter_changes_the_verifier() {
-        let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
+        let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
         let salt = [1u8; SALT_LEN];
         let base = compute_pase_verifier(&crypto, 1_234_567, 2_000, &salt).unwrap();
 

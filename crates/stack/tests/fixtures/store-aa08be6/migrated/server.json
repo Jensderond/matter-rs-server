@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "fabric_id": 1,
+  "vendor_id": 65521,
+  "controller_node_id": 112233,
+  "compressed_fabric_id": 14827384821841895085,
+  "ca_private_key": "5+Ab4HjmQtNzhAuvLU+JTFz3NqRwaTEWBBPSgpQPGl0=",
+  "rcac_tlv": "FTABCE5NyaC68ET0JAIBNwMnFHOh1cKzLXGEGCQEASQFADcGJxRzodXCsy1xhBgkBwEkCAEwCUEE0lcabQojp4NSaP3ZEhLuJG9kraV8ImJC2NzAS3xet6Wpg70hQHn7o1YIx1+GZa8kOyd7q+xuiwUpEn2pre2KAzcKNQEpARgkAmAwBBTd0d1HFFVwrCQrxV/2YG9RkTcfzDAFFN3R3UcUVXCsJCvFX/Zgb1GRNx/MGDALQCXYjJM+crEuNlwNKVSYiai4DOMQlAGjczsDbeeC2b0S3hV0u4awwDbjQBT9st7Ki66MTZhOIRHkMBf1ZFlxFrYY",
+  "controller_private_key": "StUVXUULDO7WtMW4Nh/BZ0/4pTDvm9H54kwB11ft7qs=",
+  "controller_noc_tlv": "FTABAwG2aSQCATcDJxRzodXCsy1xhBgkBAEkBQA3BiYRabYBACQVARgkBwEkCAEwCUEEXEAWytC6SOimvJdxYwcsskPBMY+EPQqx4PS4qp2/7+ATbkq44FutPnGqjNu3jY49qwW6LECoLWbFF6VLkeOxDzcKNQEoARgkAgE2AwQBBAIYMAQUKDGmUAw/oWKgG3HWZJJc0z33+ewwBRTd0d1HFFVwrCQrxV/2YG9RkTcfzBgwC0AmbZRXTXJml4+1oHvQMHQqc/BsV08TMPqoWz33XeQlrZZdsz2jgiNvRUyyIuIH/cyA4qjeu3eekiSPMZTNdaf9GA==",
+  "ipk": "WlpaWlpaWlpaWlpaWlpaWg=="
+}
