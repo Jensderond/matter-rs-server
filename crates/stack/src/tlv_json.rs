@@ -315,6 +315,8 @@ fn write_hinted<W: TLVWrite>(w: &mut W, tag: &TLVTag, v: &Value, h: &TypeHint<'_
         // `gen` can't tell us the width and the heuristics take over.
         None => match h.cluster.and_then(|c| c.find_struct(h.ty).map(|nested| (nested, c))) {
             Some((nested, cluster)) => write_hinted_struct(w, tag, v, nested, cluster),
+            // Enums and bitmaps are integers, so `1.0` must not become a TLV float.
+            None if v.is_f64() => w.u64(tag, as_unsigned(v)?),
             None => write_heuristic(w, tag, v),
         },
     }
@@ -396,7 +398,7 @@ fn write_tag_based_struct<W: TLVWrite>(w: &mut W, tag: &TLVTag, obj: &Map<String
 }
 
 fn write_unsigned<W: TLVWrite>(w: &mut W, tag: &TLVTag, v: &Value, bytes: u8) -> Result<(), Error> {
-    let n = v.as_u64().ok_or_else(invalid)?;
+    let n = as_unsigned(v)?;
     match bytes {
         1 => w.u8(tag, u8::try_from(n).map_err(|_| invalid())?),
         2 => w.u16(tag, u16::try_from(n).map_err(|_| invalid())?),
@@ -415,7 +417,7 @@ fn write_unsigned<W: TLVWrite>(w: &mut W, tag: &TLVTag, v: &Value, bytes: u8) ->
 }
 
 fn write_signed<W: TLVWrite>(w: &mut W, tag: &TLVTag, v: &Value, bytes: u8) -> Result<(), Error> {
-    let n = v.as_i64().ok_or_else(invalid)?;
+    let n = as_signed(v)?;
     match bytes {
         1 => w.i8(tag, i8::try_from(n).map_err(|_| invalid())?),
         2 => w.i16(tag, i16::try_from(n).map_err(|_| invalid())?),
@@ -428,6 +430,25 @@ fn write_signed<W: TLVWrite>(w: &mut W, tag: &TLVTag, v: &Value, bytes: u8) -> R
             w.i64(tag, n)
         }
         _ => w.i64(tag, n),
+    }
+}
+
+/// JSON has one number type and JavaScript prints whole floats without the
+/// fraction, but Python clients send `30.0`: accept that spelling for integer
+/// fields, and nothing with an actual fraction. The upper bounds are exclusive
+/// because 2^64 and 2^63 are exact as `f64` while the integer maxima are not.
+fn as_unsigned(v: &Value) -> Result<u64, Error> {
+    match v.as_f64() {
+        Some(f) if v.is_f64() && f.fract() == 0.0 && (0.0..18_446_744_073_709_551_616.0).contains(&f) => Ok(f as u64),
+        _ => v.as_u64().ok_or_else(invalid),
+    }
+}
+
+fn as_signed(v: &Value) -> Result<i64, Error> {
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    match v.as_f64() {
+        Some(f) if v.is_f64() && f.fract() == 0.0 && (-LIMIT..LIMIT).contains(&f) => Ok(f as i64),
+        _ => v.as_i64().ok_or_else(invalid),
     }
 }
 
@@ -857,6 +878,33 @@ mod tests {
         assert_eq!(tlv_to_json(&TLVElement::new(&double)).unwrap(), json!(1e300));
         // `1e300 as f32` saturates to inf, which reads back as JSON null.
         assert!(write(&json!(1e300), hint("single")).is_err());
+    }
+
+    #[test]
+    fn whole_floats_are_accepted_for_integer_fields() {
+        // OccupancySensing (1030) holdTime (3) is int16u; HA's number entity sends 30.0.
+        for (float, int, ty) in [
+            (json!(30.0), json!(30), "int16u"),
+            (json!(0.0), json!(0), "int64u"),
+            (json!(-5.0), json!(-5), "int16s"),
+            (json!(100.0), json!(100), "epoch_s"),
+            (json!(2.0), json!(2), "SomeEnum"),
+        ] {
+            assert_eq!(write(&float, hint(ty)).unwrap(), write(&int, hint(ty)).unwrap(), "{float} as {ty}");
+        }
+        for (v, ty) in [
+            (json!(30.5), "int16u"),
+            (json!(-1.0), "int16u"),
+            (json!(65536.0), "int16u"),
+            (json!(18_446_744_073_709_551_616.0), "int64u"),
+            (json!(9_223_372_036_854_775_808.0), "int64s"),
+            (json!(-32769.0), "int16s"),
+            (json!(1.5), "SomeEnum"),
+        ] {
+            assert!(write(&v, hint(ty)).is_err(), "{v} as {ty}");
+        }
+        // Without a hint a float stays a float.
+        assert_eq!(tlv_to_json(&TLVElement::new(&write(&json!(30.0), None).unwrap())).unwrap(), json!(30.0));
     }
 
     #[test]
