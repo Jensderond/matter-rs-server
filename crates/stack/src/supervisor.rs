@@ -235,9 +235,10 @@ fn build_subscribe_request<P: TLVBuilderParent>(
         .max_int_ceil(MAX_INTERVAL_CEIL_SECS)?
         .attr_requests_from(&attr_paths)?
         .event_requests_from(&event_paths)?
-        // Unfiltered: the controller's cache mirrors the whole node, including
-        // other fabrics' entries in fabric-scoped lists.
-        .fabric_filtered(false)?
+        // Filtered, as matter.js subscribes and as our own interview reads
+        // (`ops::interact::interview`): both fill the same cache, and with two
+        // filters its fabric-scoped lists would flip between two views.
+        .fabric_filtered(true)?
         .end()
 }
 
@@ -408,6 +409,7 @@ mod tests {
         assert!(!req.keep_subs().expect("KeepSubscriptions"));
         assert_eq!(req.min_int_floor().expect("MinIntervalFloor"), MIN_INTERVAL_FLOOR_SECS);
         assert_eq!(req.max_int_ceil().expect("MaxIntervalCeiling"), MAX_INTERVAL_CEIL_SECS);
+        assert!(req.fabric_filtered().expect("FabricFiltered"), "same view as the interview");
 
         let attrs = req.attr_requests().expect("AttributeRequests").expect("present");
         let attrs: Vec<AttrPath> = attrs.iter().map(|p| p.expect("path")).collect();
