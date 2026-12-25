@@ -234,9 +234,11 @@ narrow the WS bind only; they do not affect the Matter transport.
 - **Fixed mDNS hostname `matter-rs-server`.** rs-matter's `BuiltinMdns` does no
   name-conflict resolution, so two instances on one LAN segment publish
   conflicting records for `matter-rs-server.local`.
-- **mDNS degradation is log-only** — no event and no flag on the WS API. If
-  discovery misbehaves, the mDNS runner's warning in the log is the only signal;
-  the stack stays up in a degraded state rather than failing loudly.
+- **mDNS degradation is log-only** — no event and no flag on the WS API. When the
+  mDNS runner fails (say, because the interface has no IPv4 address yet at boot), it
+  is retried after 2 s, doubling to 60 s, with one `mDNS is down` warning per
+  failure. Until it is back, nodes with a live session keep working, but no other
+  node can be reached — right after a start, that is all of them.
 - **`node_addresses` is empty for nodes this process run did not commission**
   until their first CASE session refreshes it, so `get_node_ip_addresses` and
   `ping_node` answer from the stored record alone right after a restart.

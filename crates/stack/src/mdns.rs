@@ -16,6 +16,7 @@
 
 use std::net::UdpSocket;
 
+use embassy_time::{Duration, Instant, Timer};
 use rs_matter::crypto::Crypto;
 use rs_matter::error::{Error, ErrorCode};
 use rs_matter::transport::network::{Ipv4Addr, Ipv6Addr};
@@ -48,20 +49,63 @@ struct Iface {
     index: u32,
 }
 
-/// Run the built-in mDNS responder until it fails.
+/// Delay before the first new attempt, doubled for every further failure in a row.
+const RETRY_MIN: Duration = Duration::from_secs(2);
+
+/// Longest delay between two attempts. Also how long a run has to last to count
+/// as a good one, after which the delays start over.
+const RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// Keep the built-in mDNS runner going; never returns.
 ///
-/// A failure is not fatal to the stack — see the caller in [`crate::runtime`]:
-/// without mDNS, discovery and cold-resolve degrade, but already-connected nodes
-/// keep working (spike finding 3).
-pub(crate) async fn run_builtin_mdns<C: Crypto>(
+/// Every attempt lists the interfaces and binds anew, because the usual failure is
+/// a server that boots before its interface has an IPv4 address. Giving up on that
+/// would leave every node unreachable until a restart: a node is found over mDNS
+/// whenever there is no live session to it, and at boot there are none.
+pub(crate) async fn run<C: Crypto>(matter: &Matter<'_>, crypto: &C, iface: Option<&str>) {
+    let mut delay = None;
+    loop {
+        let started = Instant::now();
+        let outcome = run_builtin_mdns(matter, crypto, iface).await;
+        let next = retry_delay(delay, started.elapsed());
+        delay = Some(next);
+
+        let reason = match outcome {
+            Ok(()) => "it exited".to_string(),
+            Err(e) => format!("Error::{e}"),
+        };
+        tracing::warn!(
+            "mDNS is down ({reason}); nodes without a live session cannot be reached, retrying \
+             in {}s",
+            next.as_secs()
+        );
+        Timer::after(next).await;
+    }
+}
+
+/// How long to wait after an attempt that lasted `ran_for`; `last` is the delay
+/// before that attempt, `None` for the first one.
+fn retry_delay(last: Option<Duration>, ran_for: Duration) -> Duration {
+    match last {
+        Some(last) if ran_for < RETRY_MAX => (last * 2).min(RETRY_MAX),
+        _ => RETRY_MIN,
+    }
+}
+
+/// An interface problem, with the explanation in the error itself: [`run`] logs one
+/// line per failure.
+fn iface_error(message: String) -> Error {
+    Error::new_with_details(ErrorCode::StdIoError, message.into())
+}
+
+/// Run the built-in mDNS responder until it fails.
+async fn run_builtin_mdns<C: Crypto>(
     matter: &Matter<'_>,
     crypto: C,
     iface: Option<&str>,
 ) -> Result<(), Error> {
-    let all = if_addrs::get_if_addrs().map_err(|e| {
-        tracing::error!("enumerating network interfaces failed: {e}");
-        Error::from(ErrorCode::StdIoError)
-    })?;
+    let all = if_addrs::get_if_addrs()
+        .map_err(|e| iface_error(format!("enumerating network interfaces failed: {e}")))?;
     tracing::debug!("available network interfaces: {all:?}");
 
     let selected = select_interface(&all, iface)?;
@@ -152,8 +196,7 @@ fn select_interface(all: &[if_addrs::Interface], forced: Option<&str>) -> Result
             _ => None,
         });
         let (ipv4, index) = v4.ok_or_else(|| {
-            tracing::error!("--primary-interface {forced} not found or has no IPv4 address");
-            Error::from(ErrorCode::StdIoError)
+            iface_error(format!("--primary-interface {forced} not found or has no IPv4 address"))
         })?;
         return Ok(Iface {
             name: forced.to_string(),
@@ -208,13 +251,11 @@ fn select_interface(all: &[if_addrs::Interface], forced: Option<&str>) -> Result
     find_ipv6_candidate(is_unicast_link_local)
         .or_else(|| find_ipv6_candidate(|_| true))
         .or_else(|| {
-            tracing::warn!("no network interface with a suitable IPv6 address found");
-            find_fallback_candidate()
+            find_fallback_candidate().inspect(|_| {
+                tracing::warn!("no network interface with a suitable IPv6 address found");
+            })
         })
-        .ok_or_else(|| {
-            tracing::error!("cannot find a network interface suitable for mDNS");
-            Error::from(ErrorCode::StdIoError)
-        })
+        .ok_or_else(|| iface_error("no network interface suitable for mDNS".to_string()))
 }
 
 #[cfg(test)]
@@ -251,6 +292,39 @@ mod tests {
             oper_status: IfOperStatus::Up,
             is_p2p: false,
         }
+    }
+
+    #[test]
+    fn retries_back_off_to_a_minute_and_start_over_after_a_good_run() {
+        let secs = Duration::from_secs;
+        let mut delay = None;
+        let mut after = |ran_for| {
+            let next = retry_delay(delay, ran_for);
+            delay = Some(next);
+            next.as_secs()
+        };
+        // An interface that is not there yet fails at once, every time.
+        let failing: Vec<u64> = (0..7).map(|_| after(secs(0))).collect();
+        assert_eq!(failing, [2, 4, 8, 16, 32, 60, 60]);
+        // A short-lived run is just another failure...
+        assert_eq!(after(secs(59)), 60);
+        // ...while one that worked for a while is not held against the next.
+        assert_eq!(after(secs(3_600)), 2);
+        assert_eq!(after(secs(0)), 4);
+        // The first run is allowed to last, too.
+        assert_eq!(retry_delay(None, secs(3_600)).as_secs(), 2);
+    }
+
+    /// The reason has to be in the error: it is all the one warning per failure
+    /// gets to print.
+    #[test]
+    fn an_interface_error_says_what_is_wrong() {
+        let all = [v6("eth0", "fe80::1".parse().expect("literal"), 2)];
+        let e = select_interface(&all, Some("eth0")).expect_err("no IPv4 address yet");
+        assert_eq!(
+            e.to_string(),
+            "StdIoError: --primary-interface eth0 not found or has no IPv4 address"
+        );
     }
 
     #[test]

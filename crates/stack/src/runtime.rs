@@ -12,7 +12,7 @@
 //! |---------------------------|----------------------------------------------|
 //! | `Matter::run` (transport) | fatal — nothing works without it; stop        |
 //! | IM responder              | fatal — no reports, no replies; stop          |
-//! | built-in mDNS             | warn, keep running (spike finding 3)          |
+//! | built-in mDNS             | warn, retry with backoff (`mdns::run`)        |
 //! | resumption persist        | warn, keep running (costs a CASE handshake)   |
 //! | request loop              | `Shutdown` was requested; stop                |
 
@@ -311,23 +311,14 @@ pub(crate) fn run_stack(
         }
     };
 
-    // Degraded, not dead: no mDNS means no discovery and no resolving a node we
-    // have never talked to, but live sessions and subscriptions keep working
-    // (spike finding 3). `pending()` keeps this arm of the select from ending the
-    // stack.
-    let mdns_fut = async {
-        match mdns::run_builtin_mdns(matter, &ctx.crypto, config.primary_interface.as_deref()).await
-        {
-            Ok(()) => tracing::warn!("mDNS runner exited; discovery and cold-resolve degraded"),
-            Err(e) => tracing::warn!(
-                "mDNS runner exited: Error::{e}; discovery and cold-resolve degraded"
-            ),
-        }
-        pending::<()>().await
-    };
+    // Degraded, not dead: live sessions and subscriptions keep working without
+    // mDNS, but every node that has none — all of them, at boot — stays unreachable
+    // until it is back. So it is retried forever and never ends the stack.
+    let mdns_fut = mdns::run(matter, &ctx.crypto, config.primary_interface.as_deref());
 
     // Also degraded-not-dead: losing the resumption cache means a full CASE
     // handshake next time, which is the same fallback any resumption miss takes.
+    // `pending()` keeps this arm of the select from ending the stack.
     let persist_fut = async {
         if let Err(e) = matter
             .run_persist_resumption(
@@ -343,8 +334,8 @@ pub(crate) fn run_stack(
 
     let requests = request_loop(&ex, &ctx, rx);
 
-    // `select4` and not five arms: the two warn-and-continue futures both end in
-    // `pending()`, so their inner `select` never resolves and they cannot stop
+    // `select4` and not five arms: neither of the two warn-and-continue futures
+    // ever completes, so their inner `select` never resolves and they cannot stop
     // the stack on their own.
     futures_lite::future::block_on(ex.run(async {
         select4(
