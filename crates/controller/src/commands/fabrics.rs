@@ -43,6 +43,15 @@ pub async fn set_default_fabric_label(
 
     let label_arg = args.get("label").and_then(Value::as_str);
     let label = normalize_fabric_label(label_arg);
+    // As matter.js' `CommissioningController.updateFabricLabel`: nothing to do for
+    // the label we already have. HA awaits this command on every setup, almost
+    // always with the same label, and must not wait for a push to every node. The
+    // connection keeps its claim, exactly as after a real update. The stored label
+    // is also the live one: the stack boots with it, and it is only stored below,
+    // after the stack accepted it.
+    if label == c.config_snapshot().fabric_label {
+        return Ok(Value::Null);
+    }
     match c.stack.update_fabric_label(label.clone()).await {
         Ok(()) => {
             // The label is already live on the fabric; a config.json that could
@@ -233,9 +242,38 @@ mod tests {
         assert_eq!(v, json!({"fabric_label": "Second"}));
     }
 
+    /// HA sends its label on every setup and awaits the reply, so repeating the
+    /// current one must not contact any node. It still claims the label, or a
+    /// second client could rename the fabric under a connected HA.
+    #[tokio::test]
+    async fn an_unchanged_label_claims_ownership_without_contacting_nodes() {
+        let r = rig();
+        let set = |conn: u64, label: &str| {
+            let (ctrl, cmd) = (r.ctrl.clone(), cmd("set_default_fabric_label", json!({"label": label})));
+            async move { ctrl.handle_command(ConnId(conn), &cmd).await.unwrap() }
+        };
+        let updates = || r.stack.calls().iter().filter(|c| c.starts_with("update_fabric_label")).count();
+
+        // First call of this process, equal after normalization to the default.
+        assert_eq!(set(1, "  HomeAssistant ").await, serde_json::Value::Null);
+        assert_eq!(updates(), 0);
+        set(2, "Nope").await; // conn 1 owns the label
+        assert_eq!(updates(), 0);
+        set(1, "Casa").await; // and can still change it
+        assert_eq!(updates(), 1);
+        set(1, "Casa").await;
+        assert_eq!(updates(), 1);
+        r.ctrl.connection_closed(ConnId(1));
+        set(2, "Casa").await;
+        set(1, "Nope").await; // conn 2 took over with an unchanged label
+        assert_eq!(updates(), 1);
+        assert_eq!(call(&r, "get_fabric_label", json!({})).await.unwrap(), json!({"fabric_label": "Casa"}));
+    }
+
     #[tokio::test]
     async fn empty_label_resets_to_homeassistant() {
         let r = rig();
+        call(&r, "set_default_fabric_label", json!({"label": "Casa"})).await.unwrap();
         call(&r, "set_default_fabric_label", json!({"label": ""})).await.unwrap();
         let v = call(&r, "get_fabric_label", json!({})).await.unwrap();
         assert_eq!(v, json!({"fabric_label": "HomeAssistant"}));
