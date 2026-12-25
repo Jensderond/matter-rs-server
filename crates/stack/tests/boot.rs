@@ -111,6 +111,13 @@ async fn stack_boots_persists_identity_and_shuts_down() {
     // Still serving — the supervisors did not block the request loop.
     assert_eq!(handle.node_addresses(1001).await.unwrap(), Vec::<String>::new());
 
+    // Renaming the fabric does not wait for the nodes, let alone for ones that are
+    // offline like these two.
+    tokio::time::timeout(Duration::from_secs(1), handle.update_fabric_label("Renamed".into()))
+        .await
+        .expect("a rename must not wait for unreachable nodes")
+        .expect("the local label is updated");
+
     tokio::time::timeout(Duration::from_secs(20), handle.shutdown())
         .await
         .expect("shutdown must return (thread joined), not hang");

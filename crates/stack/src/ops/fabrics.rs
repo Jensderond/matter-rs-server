@@ -2,6 +2,8 @@
 //! (`OperationalCredentials.Fabrics`), removing one of them, and pushing a new
 //! label for *our* fabric.
 
+use std::collections::BTreeMap;
+
 use matter_rs_controller::stack_api::{
     AttributePathSpec, DeviceFabric, StackError, StackErrorKind,
 };
@@ -13,6 +15,9 @@ use crate::ops::{interact, OP_CREDS, ROOT_ENDPOINT};
 
 /// `OperationalCredentials.Fabrics` attribute id.
 const FABRICS_ATTR: u32 = 1;
+
+/// `OperationalCredentials.CurrentFabricIndex` attribute id.
+const CURRENT_FABRIC_INDEX_ATTR: u32 = 5;
 
 /// Node's wording, reproduced verbatim: the WS client matches on it.
 const NO_FABRICS: &str = "No or invalid response received while querying fabrics";
@@ -131,14 +136,14 @@ fn check_noc_response(command: &str, resp: &Value) -> Result<(), StackError> {
     }
 }
 
-pub(crate) async fn update_fabric_label<C: Crypto>(
+/// Rename our fabric locally. That is the authoritative copy (rs-matter re-adds the
+/// fabric from storage on every start); the pushes to the devices are only there so
+/// other administrators see the new name, and are up to the caller:
+/// [`push_label_to_live_nodes`].
+pub(crate) fn update_fabric_label<C: Crypto>(
     ctx: &StackCtx<C>,
     label: &str,
 ) -> Result<(), StackError> {
-    // Local state first: it is the authoritative copy (rs-matter re-adds the
-    // fabric from storage on every start), and the device-side pushes below are
-    // only there so other administrators see the new name.
-    //
     // Clamped to the byte budget for the same reason as at bootstrap: the stored
     // label is capped at 32 *chars*, `Fabric::label` holds 32 *bytes*, and
     // `update_label` answers `ConstraintError` — not a truncation — for anything
@@ -146,21 +151,63 @@ pub(crate) async fn update_fabric_label<C: Crypto>(
     let label = crate::identity::truncate_to_bytes(label, crate::identity::FABRIC_LABEL_MAX_BYTES);
     ctx.matter
         .with_state(|s| s.fabrics.update_label(ctx.fab_idx, label).map(|_| ()))
-        .map_err(map_err)?;
+        .map_err(map_err)
+}
 
-    // Snapshot the node list: the borrow must not be held across an await, and
-    // a supervisor starting or stopping mid-loop is not worth serialising.
-    let nodes: Vec<u64> = ctx.supervisors.borrow().keys().copied().collect();
+/// Tell every node with a live subscription the label our fabric has now.
+///
+/// The others are most likely offline and would cost a full timeout each. They get
+/// it from their supervisor, which compares labels whenever it establishes a
+/// subscription.
+pub(crate) async fn push_label_to_live_nodes<C: Crypto>(ctx: &StackCtx<C>) {
+    // Snapshot the node list: the borrow must not be held across an await.
+    let nodes: Vec<u64> = ctx.subs.borrow().keys().copied().collect();
     for node_id in nodes {
-        push_fabric_label(ctx, node_id, label).await;
+        // Gone silent or removed while an earlier node was being told.
+        if ctx.subs.borrow().contains_key(&node_id) {
+            push_current_label(ctx, node_id).await;
+        }
     }
+}
 
-    Ok(())
+/// Tell one node the label our fabric has now, again if it was renamed meanwhile.
+///
+/// The repeat is what makes overlapping pushes safe: whichever of them sent an old
+/// label also sends the new one after it.
+pub(crate) async fn push_current_label<C: Crypto>(ctx: &StackCtx<C>, node_id: u64) {
+    loop {
+        let label = current_label(ctx);
+        push_fabric_label(ctx, node_id, &label).await;
+        if current_label(ctx) == label {
+            break;
+        }
+    }
+}
+
+/// The label our fabric has now.
+pub(crate) fn current_label<C: Crypto>(ctx: &StackCtx<C>) -> String {
+    ctx.matter.with_state(|s| {
+        s.fabrics.get(ctx.fab_idx).map(|f| f.label().to_string()).unwrap_or_default()
+    })
+}
+
+/// The label a device has for our fabric, from a snapshot of its attributes; `None`
+/// if the snapshot does not tell.
+pub(crate) fn label_on_device(attributes: &BTreeMap<String, Value>) -> Option<String> {
+    let attr = |id: u32| attributes.get(&format!("{ROOT_ENDPOINT}/{OP_CREDS}/{id}"));
+    // By index and not just the first entry, as nothing forces a device to honour
+    // the fabric filter we subscribe with.
+    let ours = attr(CURRENT_FABRIC_INDEX_ATTR)?.as_u64()?;
+    let entry = attr(FABRICS_ATTR)?
+        .as_array()?
+        .iter()
+        .find(|f| f.get(tag::FABRIC_INDEX).and_then(Value::as_u64) == Some(ours))?;
+    Some(entry.get(tag::LABEL).and_then(Value::as_str).unwrap_or_default().to_string())
 }
 
 /// Tell one node the new label for our fabric. Best-effort by design: an
 /// unreachable or objecting node must not fail the operation that triggered this,
-/// it just keeps the old label until someone renames again.
+/// it just keeps the old label until its supervisor finds out (`supervisor::supervise`).
 ///
 /// Shared with `ops::commission`, which does the same push at the end of a fresh
 /// commissioning — same truncation, same command, same warning.
@@ -268,6 +315,22 @@ mod tests {
             assert_eq!(e.kind, StackErrorKind::Sdk);
             assert_eq!(e.message, NO_FABRICS);
         }
+    }
+
+    #[test]
+    fn the_label_on_a_device_is_the_one_of_its_current_fabric() {
+        let snapshot = |fabrics: Value, current: Value| {
+            BTreeMap::from([("0/62/1".to_string(), fabrics), ("0/62/5".to_string(), current)])
+        };
+        // An unfiltered list, ours last.
+        let two = json!([{"5": "Apple", "254": 1}, {"5": "HomeAssistant", "254": 2}]);
+        assert_eq!(label_on_device(&snapshot(two, json!(2))).as_deref(), Some("HomeAssistant"));
+        // Never named is a label too, and one that needs replacing.
+        assert_eq!(label_on_device(&snapshot(json!([{"254": 2}]), json!(2))).as_deref(), Some(""));
+        // A snapshot that does not tell must not cause a push.
+        assert_eq!(label_on_device(&snapshot(json!([{"5": "a", "254": 1}]), json!(2))), None);
+        assert_eq!(label_on_device(&snapshot(json!(null), json!(2))), None);
+        assert_eq!(label_on_device(&BTreeMap::new()), None);
     }
 
     #[test]

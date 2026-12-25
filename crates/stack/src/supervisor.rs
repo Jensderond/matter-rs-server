@@ -34,6 +34,7 @@ use rs_matter::transport::exchange::Exchange;
 use crate::ctx::{
     map_err, map_err_established, with_timeout_mapped, StackCtx, INTERVIEW_TIMEOUT_SECS,
 };
+use crate::ops::fabrics;
 use crate::reports::{walk_events, AttrAccumulator};
 
 /// Report no *more* often than this. 0 = "as soon as something changes", which
@@ -64,10 +65,13 @@ const BACKOFF_SCHEDULE_SECS: [u64; 5] = [2, 5, 10, 30, 60];
 
 pub(crate) async fn supervise<C: Crypto>(ctx: Rc<StackCtx<C>>, node_id: u64) {
     let mut backoff_idx = 0usize;
+    // The fabric label this node was last sent from here. A node that refuses it is
+    // not asked again on every resubscribe.
+    let mut label_sent: Option<String> = None;
 
     loop {
         match establish(&ctx, node_id).await {
-            Ok(established) => {
+            Ok((established, device_label)) => {
                 // Reset only on success: a subscription that establishes and
                 // then goes silent immediately retries at delay 0, because the
                 // device was demonstrably reachable a moment ago.
@@ -79,6 +83,13 @@ pub(crate) async fn supervise<C: Crypto>(ctx: Rc<StackCtx<C>>, node_id: u64) {
                 // suspend between its insert and its return, so no cancellation
                 // can slip in before this line either.
                 let owned = SubscriptionGuard::new(&ctx, node_id, established.subscription_id);
+
+                // A node that was offline when the fabric was renamed.
+                let label = fabrics::current_label(&ctx);
+                if label_is_stale(device_label.as_deref(), &label, label_sent.as_deref()) {
+                    fabrics::push_current_label(&ctx, node_id).await;
+                    label_sent = Some(label);
+                }
 
                 watch_liveness(&ctx, node_id, established.max_int).await;
 
@@ -113,6 +124,7 @@ pub(crate) async fn supervise<C: Crypto>(ctx: Rc<StackCtx<C>>, node_id: u64) {
 }
 
 /// CASE + wildcard subscribe, then announce the node and publish its snapshot.
+/// Also returns the label the node has for our fabric, if its snapshot tells.
 ///
 /// Four ordering rules, all of them load-bearing:
 ///
@@ -138,7 +150,7 @@ pub(crate) async fn supervise<C: Crypto>(ctx: Rc<StackCtx<C>>, node_id: u64) {
 async fn establish<C: Crypto>(
     ctx: &StackCtx<C>,
     node_id: u64,
-) -> Result<SubscribeEstablished, StackError> {
+) -> Result<(SubscribeEstablished, Option<String>), StackError> {
     // Before the subscribe, so the priming events below re-seed a clean mark.
     ctx.reset_event_high_water(node_id);
     // A resubscribe orphans any report the old subscription left half-sent.
@@ -211,6 +223,7 @@ async fn establish<C: Crypto>(
             idle_ms.unwrap_or_default(),
             active_ms.unwrap_or_default()
         );
+        let device_label = fabrics::label_on_device(&attributes);
         // Rule 4: available first, then its state.
         let _ = ctx.events.send(StackEvent::NodeState {
             node_id,
@@ -218,9 +231,15 @@ async fn establish<C: Crypto>(
         });
         let _ = ctx.events.send(StackEvent::PrimingSnapshot { node_id, attributes });
 
-        Ok(established)
+        Ok((established, device_label))
     }, |e| if case_up.get() { map_err_established(e) } else { map_err(e) })
     .await
+}
+
+/// Whether a node has to be told our fabric's label: it has another one, and was not
+/// sent this one before.
+fn label_is_stale(on_device: Option<&str>, ours: &str, sent: Option<&str>) -> bool {
+    on_device.is_some_and(|l| l != ours) && sent != Some(ours)
 }
 
 /// Write the one subscription matter.js maintains per node: every attribute and
@@ -402,6 +421,20 @@ mod tests {
     fn the_requested_ceiling_is_inside_the_deadline_it_implies() {
         assert!(liveness_deadline(MAX_INTERVAL_CEIL_SECS).as_secs() > u64::from(MAX_INTERVAL_CEIL_SECS));
         assert_eq!(MIN_INTERVAL_FLOOR_SECS, 0, "report as soon as anything changes");
+    }
+
+    // -------------------------------------------------------------- label
+
+    #[test]
+    fn a_label_is_sent_once_and_only_to_a_node_that_has_another() {
+        assert!(label_is_stale(Some("old"), "new", None));
+        assert!(label_is_stale(Some(""), "new", None), "never named");
+        assert!(!label_is_stale(Some("new"), "new", None), "nothing changed");
+        assert!(!label_is_stale(None, "new", None), "the snapshot did not tell");
+        // A node that refused it, or took it without reporting so.
+        assert!(!label_is_stale(Some("old"), "new", Some("new")));
+        // Renamed once more since.
+        assert!(label_is_stale(Some("old"), "newer", Some("new")));
     }
 
     // ------------------------------------------------------------ request

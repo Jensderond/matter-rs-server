@@ -561,7 +561,14 @@ async fn handle_request<C: Crypto>(ctx: Rc<StackCtx<C>>, req: StackRequest) {
             let _ = reply.send(r);
         }
         StackRequest::UpdateFabricLabel { label, reply } => {
-            let _ = reply.send(ops::fabrics::update_fabric_label(&ctx, &label).await);
+            let r = ops::fabrics::update_fabric_label(&ctx, &label);
+            let renamed = r.is_ok();
+            let _ = reply.send(r);
+            // After the reply, as the caller need not wait for the devices: this task
+            // is detached, and is dropped with the others on shutdown.
+            if renamed {
+                ops::fabrics::push_label_to_live_nodes(&ctx).await;
+            }
         }
         StackRequest::NodeAddresses { node_id, reply } => {
             // The address cache only, not the peer addresses of the node's live
