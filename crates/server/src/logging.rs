@@ -16,6 +16,15 @@ pub fn map_level(name: &str) -> Option<Level> {
     }
 }
 
+/// The level to start at for `--log-level`, and the name `get_loglevel` reports
+/// for it. An unknown name falls back to info, and has to report info as well.
+fn startup_level(name: &str) -> (Level, &str) {
+    match map_level(name) {
+        Some(level) => (level, name),
+        None => (Level::INFO, "info"),
+    }
+}
+
 /// The reload handle for the one `EnvFilter` in the layer stack. `S` is
 /// `Registry` because the filter is layered directly onto the registry, before
 /// the stderr/file sinks — see [`init`].
@@ -79,9 +88,12 @@ impl matter_rs_controller::real::LogLevels for LogControl {
             tracing::warn!("ignoring unknown log level {name:?}");
             return;
         };
+        // Without `RUST_LOG`, unlike `init`: its directives take precedence over the
+        // default one, so with `RUST_LOG=info` a client asking for debug was told it
+        // got debug while the filter stayed at info. An explicit request wins.
         let filter = tracing_subscriber::EnvFilter::builder()
             .with_default_directive(level.into())
-            .from_env_lossy();
+            .parse_lossy("");
         if let Err(e) = self.handle.reload(filter) {
             tracing::error!("could not apply log level {name:?}: {e}");
             return;
@@ -92,7 +104,7 @@ impl matter_rs_controller::real::LogLevels for LogControl {
 }
 
 pub fn init(config: &Config) -> LogControl {
-    let level = map_level(&config.log_level).unwrap_or(Level::INFO);
+    let (level, level_name) = startup_level(&config.log_level);
     let filter = tracing_subscriber::EnvFilter::builder()
         .with_default_directive(level.into())
         .from_env_lossy();
@@ -117,7 +129,11 @@ pub fn init(config: &Config) -> LogControl {
     let has_file = file_layer.is_some();
     tracing_subscriber::registry().with(filter_layer).with(stderr_layer).with(file_layer).init();
 
-    LogControl { handle, console: Mutex::new(config.log_level.clone()), has_file }
+    if level_name != config.log_level {
+        tracing::warn!("unknown --log-level {:?}; using {level_name}", config.log_level);
+    }
+
+    LogControl { handle, console: Mutex::new(level_name.to_string()), has_file }
 }
 
 #[cfg(test)]
@@ -162,16 +178,33 @@ mod tests {
 
     #[test]
     fn set_console_level_is_reported_back_verbatim() {
-        // `set` reads the process environment via `EnvFilter::from_env_lossy`;
-        // `config`'s tests write it, so this must hold the crate-wide lock for
-        // as long as `set` might run — see `crate::test_env`.
-        let _env = crate::test_env::lock();
         let (c, _layer) = control("info", false);
         assert_eq!(c.get(), ("info".to_string(), None));
         c.set(Some("warning"), None);
         // The client's spelling, not tracing's — Node-server clients send and
         // expect "warning".
         assert_eq!(c.get(), ("warning".to_string(), None));
+    }
+
+    /// `RUST_LOG=info` used to win from an explicit `set_loglevel debug`, which
+    /// nevertheless reported success.
+    #[test]
+    fn an_explicit_set_wins_from_rust_log() {
+        // This writes the environment, which `config`'s tests touch as well — see
+        // `crate::test_env`.
+        let _env = crate::test_env::lock();
+        std::env::set_var("RUST_LOG", "info,matter_rs_server=warn");
+        let (c, _layer) = control("info", false);
+        c.set(Some("debug"), None);
+        std::env::remove_var("RUST_LOG");
+        assert_eq!(c.get().0, "debug");
+        assert_eq!(c.handle.with_current(|f| f.to_string()).unwrap(), "debug");
+    }
+
+    #[test]
+    fn an_unknown_startup_level_is_reported_as_the_level_it_runs_at() {
+        assert_eq!(startup_level("warning"), (Level::WARN, "warning"));
+        assert_eq!(startup_level("chatty"), (Level::INFO, "info"));
     }
 
     #[test]
@@ -183,8 +216,6 @@ mod tests {
 
     #[test]
     fn file_level_mirrors_the_console_level_only_when_a_log_file_exists() {
-        // See `set_console_level_is_reported_back_verbatim`: `set` reads env.
-        let _env = crate::test_env::lock();
         let (c, _layer) = control("info", true);
         assert_eq!(c.get(), ("info".to_string(), Some("info".to_string())));
         // Deviation #4: file_loglevel is not independently settable; the
@@ -205,9 +236,6 @@ mod tests {
     /// rather than claim a change it did not make.
     #[test]
     fn a_failed_reload_does_not_change_the_reported_level() {
-        // `set` builds its filter (reading env) before it ever attempts the
-        // reload that then fails, so this reads env too — same lock.
-        let _env = crate::test_env::lock();
         let (c, layer) = control("info", false);
         drop(layer);
         c.set(Some("debug"), None);

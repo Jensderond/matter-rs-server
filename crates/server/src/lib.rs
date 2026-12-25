@@ -12,12 +12,10 @@ pub mod ws;
 /// collision on a specific key.
 ///
 /// Cargo runs every `#[test]` fn in this crate's one `--lib` binary as threads
-/// in a single process. `config`'s tests write env vars directly; `logging`'s
-/// tests read the environment indirectly via
-/// `tracing_subscriber::EnvFilter::from_env_lossy` (reached through
-/// `LogControl::set`). A lock local to either module only serializes that
+/// in a single process. `config`'s tests write env vars, and so does one of
+/// `logging`'s (`RUST_LOG`). A lock local to either module only serializes that
 /// module's own tests against each other and does nothing to stop one
-/// module's write racing the other's read — hence this lock lives here, where
+/// module's write racing the other's — hence this lock lives here, where
 /// both modules' test code can reach it, rather than in `config`.
 #[cfg(test)]
 pub(crate) mod test_env {

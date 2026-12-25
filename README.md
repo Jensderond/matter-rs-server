@@ -252,7 +252,8 @@ ones that need tightening get tightened.
    and sooner, than the Node server would send.
 3. **`set_loglevel` drives one global filter.** `file_loglevel` mirrors
    `console_loglevel` when `--log-file` is set and is `null` otherwise; there is no
-   independent per-sink level.
+   independent per-sink level. It replaces any `RUST_LOG` directives, which at
+   startup do take precedence over `--log-level`.
 4. **`discover` / `discover_commissionable_nodes` return instance name + address
    only.** rs-matter's browse does not expose the mDNS TXT metadata, so every other
    field carries Node's own default (`host_name: "000000000000"`,

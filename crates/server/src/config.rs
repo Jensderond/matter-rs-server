@@ -108,8 +108,8 @@ mod tests {
     /// Clears every `Config` env binding, then runs `f` while holding
     /// `crate::test_env`'s crate-wide lock. That lock — not one local to this
     /// module — is what actually closes the race: this crate's `--lib` test
-    /// binary also contains `logging`'s tests, some of which read the
-    /// environment via `EnvFilter::from_env_lossy`, and a module-local mutex
+    /// binary also contains `logging`'s tests, one of which writes
+    /// `RUST_LOG`, and a module-local mutex
     /// would do nothing to serialize against those. See `crate::test_env` for
     /// the full rationale.
     fn with_clean_env<T>(f: impl FnOnce() -> T) -> T {
