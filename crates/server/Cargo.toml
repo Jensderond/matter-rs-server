@@ -29,6 +29,7 @@ futures-util = "0.3"
 socket2 = { version = "0.5", features = ["all"] }
 
 [dev-dependencies]
+async-trait.workspace = true
 # 0.24 here vs axum's 0.29 pulled in transitively: two versions of the same
 # crate in the graph, but this one is test-only (a WS client, not the server's
 # own implementation), so the duplication is accepted rather than chased.

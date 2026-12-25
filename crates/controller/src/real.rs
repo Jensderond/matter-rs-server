@@ -87,9 +87,9 @@ impl MatterController {
     /// caller. `f` may return a value derived from the mutation (e.g. an
     /// allocated node id).
     ///
-    /// **The `config_write` lock is the point of this function.** Commands from
-    /// two different WS connections run as independent tasks (`ws.rs` serializes
-    /// only *within* one connection), and five commands mutate the config. With
+    /// **The `config_write` lock is the point of this function.** Commands run as
+    /// independent tasks (`ws.rs` orders only a few of them, and only *within* one
+    /// connection), and five commands mutate the config. With
     /// the read-modify-write unserialized, T1 clones, T2 clones, T1 saves, T2
     /// saves — and T1's mutation is gone from both disk and memory. Only
     /// `do_commission` used to hold anything (`alloc_lock`), which is why this
@@ -383,9 +383,9 @@ mod tests {
     }
 
     /// Important-1 regression. `update_config` is a read-modify-write and the
-    /// commands that call it run as independent tasks (`ws.rs` serializes only
-    /// within one connection, and two connections is the normal case: HA plus a
-    /// debug client, or a reconnect while the old one still drains). Before the
+    /// commands that call it run as independent tasks (`ws.rs` orders some of them,
+    /// but only within one connection, and two connections is the normal case: HA
+    /// plus a debug client, or a reconnect while the old one still drains). Before the
     /// `config_write` lock, T1 could clone, T2 clone, T1 save, T2 save — and T1's
     /// mutation was gone from both disk and memory.
     ///
@@ -449,7 +449,7 @@ mod tests {
     /// The same race through the actual command surface, which is how it is
     /// reachable: `set_wifi_credentials` and `set_thread_dataset` are two of the
     /// five config writers and neither holds any lock of its own. Two connections,
-    /// because `ws.rs` serializes commands only within one.
+    /// because `ws.rs` runs credential commands in order within one.
     #[test]
     fn concurrent_credential_commands_from_two_connections_both_survive() {
         use crate::api::{ConnId, Controller};

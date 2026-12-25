@@ -23,7 +23,9 @@ pub trait Controller: Send + Sync + 'static {
     fn server_info(&self) -> ServerInfoMessage;
     fn node_count(&self) -> usize;
     async fn handle_command(&self, conn: ConnId, cmd: &CommandMessage) -> Result<serde_json::Value, CommandError>;
-    /// Called exactly once when a connection closes (any reason). Default no-op.
+    /// Called when a connection closes (any reason), and again after each of its
+    /// commands that was still running at that point, so it must be idempotent.
+    /// Default no-op.
     fn connection_closed(&self, _conn: ConnId) {}
     /// Subscribes to the controller's event broadcast stream.
     ///

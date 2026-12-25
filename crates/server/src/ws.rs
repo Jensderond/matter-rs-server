@@ -14,18 +14,28 @@
 //!    is subscribed at connect time, any events published before
 //!    `start_listening` succeeds are drained (discarded) at that point, so
 //!    the subscription effectively begins at `start_listening`.
-//! 5. A `true` on the shared shutdown watch (or the sender being dropped)
+//! 5. Commands run concurrently: anything that may wait on a device gets its own
+//!    task, so one offline node cannot hold up the other commands, the events,
+//!    the pings or the shutdown of a connection (Home Assistant uses exactly
+//!    one). Replies carry their own `message_id` and may come back in any order.
+//!    See [`schedule`] for what is still ordered, and why.
+//! 6. A `true` on the shared shutdown watch (or the sender being dropped)
 //!    sends a `{"event":"server_shutdown","data":null}` frame and closes
 //!    the connection, regardless of listening state.
 
+use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
 use axum::response::Response;
-use futures_util::SinkExt;
+use futures_util::{FutureExt, SinkExt};
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{mpsc, oneshot, Semaphore};
 
+use matter_rs_controller::api::{ConnId, Controller};
 use matter_rs_wire::envelope::{CommandMessage, ErrorResult, SuccessResult};
 use matter_rs_wire::error::ServerErrorCode;
 
@@ -33,17 +43,30 @@ use crate::http::AppState;
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Commands of one connection that may be talking to devices at the same time;
+/// the rest wait for a free slot. Half of rs-matter's session table
+/// (`max-sessions-32` in `crates/stack`), because every unreachable node a
+/// command tries to resolve claims a session next to the ones the supervisors
+/// already hold.
+const MAX_IN_FLIGHT: usize = 16;
+
+/// Commands of one connection that may be unanswered, running or waiting. Beyond
+/// this a command is refused with an error reply. Refused rather than left
+/// unread: pings and the close frame arrive on the same stream, behind the
+/// commands, so a server that stops reading also stops answering those.
+const MAX_PENDING: usize = 1024;
+
 pub async fn ws_upgrade(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
     ws.on_upgrade(move |socket| handle_connection(socket, state))
 }
 
 async fn handle_connection(mut socket: WebSocket, state: AppState) {
-    let conn = matter_rs_controller::api::ConnId(NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed));
+    let conn = ConnId(NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed));
 
     // Guard: connection_closed fires on every exit path, including panics.
     struct CloseGuard {
-        controller: std::sync::Arc<dyn matter_rs_controller::api::Controller>,
-        conn: matter_rs_controller::api::ConnId,
+        controller: Arc<dyn Controller>,
+        conn: ConnId,
     }
     impl Drop for CloseGuard {
         fn drop(&mut self) {
@@ -65,19 +88,47 @@ async fn handle_connection(mut socket: WebSocket, state: AppState) {
     let mut events = state.controller.subscribe_events();
     let mut shutdown = state.shutdown.clone();
     let mut listening = false;
+    // Declared after `_close_guard`, so dropped before it: `Commands::spawn`
+    // relies on the receiver being gone by the time `connection_closed` runs.
+    let (reply_tx, mut replies) = mpsc::unbounded_channel::<String>();
+    let mut commands = Commands::new(state.controller.clone(), conn, reply_tx);
 
     loop {
         tokio::select! {
             msg = socket.recv() => {
                 let Some(Ok(msg)) = msg else { return };
                 let Message::Text(text) = msg else { continue };
-                let (frame, started_listening) = handle_text_frame(&state, conn, &text, &mut listening).await;
-                if started_listening {
-                    // The events receiver subscribed at connect time; drain
-                    // anything queued before this start_listening so events
-                    // only flow from this point forward.
-                    while events.try_recv().is_ok() {}
+                let cmd: CommandMessage = match serde_json::from_str(&text) {
+                    Ok(cmd) => cmd,
+                    Err(e) => {
+                        let frame = error_frame(String::new(), ServerErrorCode::InvalidArguments, e.to_string());
+                        if socket.send(Message::Text(frame.into())).await.is_err() { return; }
+                        continue;
+                    }
+                };
+                let frame = match schedule(&cmd) {
+                    Schedule::Inline => {
+                        let starts_listening = cmd.command == "start_listening" && !listening;
+                        let (frame, ok) = execute(&*state.controller, conn, cmd).await;
+                        if starts_listening && ok {
+                            // The events receiver subscribed at connect time; drain
+                            // anything queued before this start_listening so events
+                            // only flow from this point forward.
+                            while events.try_recv().is_ok() {}
+                            listening = true;
+                        }
+                        Some(frame)
+                    }
+                    Schedule::Ordered(lane) => commands.spawn(cmd, Some(lane)),
+                    Schedule::Concurrent => commands.spawn(cmd, None),
+                };
+                if let Some(frame) = frame {
+                    if socket.send(Message::Text(frame.into())).await.is_err() { return; }
                 }
+            }
+            // `commands` keeps a sender, so this never yields `None`.
+            Some(frame) = replies.recv() => {
+                commands.pending -= 1;
                 if socket.send(Message::Text(frame.into())).await.is_err() { return; }
             }
             ev = events.recv() => {
@@ -114,31 +165,182 @@ async fn handle_connection(mut socket: WebSocket, state: AppState) {
     }
 }
 
-/// Handles one inbound text frame, returning the reply frame and whether
-/// this call just flipped `listening` from false to true (i.e. a
-/// successful `start_listening`), so the caller can drain any events
-/// queued on the broadcast receiver before this point.
-async fn handle_text_frame(
-    state: &AppState,
-    conn: matter_rs_controller::api::ConnId,
-    text: &str,
-    listening: &mut bool,
-) -> (String, bool) {
-    let cmd: CommandMessage = match serde_json::from_str(text) {
-        Ok(c) => c,
-        Err(e) => {
-            return (serde_json::to_string(&ErrorResult::new(
-                String::new(), ServerErrorCode::InvalidArguments, e.to_string(),
-            )).unwrap(), false);
+/// How a command runs relative to the others on its connection.
+#[derive(Debug, PartialEq, Eq)]
+enum Schedule {
+    /// In the connection loop, answered before the next frame is read.
+    Inline,
+    /// In its own task, after every earlier command in the same lane has finished.
+    Ordered(Lane),
+    /// In its own task, ordered against nothing.
+    Concurrent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Lane {
+    Node(u64),
+    Fabric,
+}
+
+/// What stays ordered now that commands overlap.
+///
+/// Node starts every command as its frame arrives and orders nothing after that.
+/// JavaScript gives it one guarantee for free, though: each handler runs up to its
+/// first await before the next one starts, so commands at least *begin* in arrival
+/// order. Tasks on tokio's thread pool do not even do that, hence:
+///
+/// - **Inline**: commands that answer from memory or our own config and never
+///   wait on a device. `start_listening` has to be here (its reply must precede
+///   every event frame, because HA takes the next frame for that reply), and so do
+///   the credential writes: two of them must land in the order sent, and
+///   `set_wifi_credentials` before the `commission_with_code` that follows it.
+/// - **One lane per node**: an "on" and an "off" sent back to back would otherwise
+///   race to the device and leave it in either state. An interview belongs here as
+///   well: it replaces the cached attributes with what it read, so a command
+///   overlapping it could have its result overwritten by an older value. A slow
+///   node still delays its own commands, but nobody else's.
+/// - **One lane for the fabric**: commissioning stamps the current fabric label on
+///   the new device, so a label change sent before it has to be finished.
+///
+/// Anything else, unknown names included, is `Concurrent`: forgetting to list a
+/// new command here costs ordering, never a blocked connection.
+fn schedule(cmd: &CommandMessage) -> Schedule {
+    match cmd.command.as_str() {
+        "start_listening" | "server_info" | "get_nodes" | "get_node" | "diagnostics"
+        | "set_wifi_credentials" | "set_thread_dataset" | "remove_wifi_credentials"
+        | "remove_thread_dataset" | "get_all_credentials" | "get_fabric_label"
+        | "get_vendor_names" | "get_loglevel" | "set_loglevel" => Schedule::Inline,
+
+        "device_command" | "read_attribute" | "write_attribute" | "interview_node"
+        | "remove_node" | "open_commissioning_window" | "get_matter_fabrics"
+        | "remove_matter_fabric" | "set_acl_entry" | "set_node_binding" => {
+            match cmd.args.get("node_id").and_then(serde_json::Value::as_u64) {
+                Some(node_id) => Schedule::Ordered(Lane::Node(node_id)),
+                // No usable node id: the handler answers with an argument error.
+                None => Schedule::Concurrent,
+            }
         }
-    };
-    let is_start_listening = cmd.command == "start_listening";
-    match state.controller.handle_command(conn, &cmd).await {
-        Ok(result) => {
-            let started_listening = is_start_listening && !*listening;
-            if is_start_listening { *listening = true; }
-            (serde_json::to_string(&SuccessResult { message_id: cmd.message_id, result }).unwrap(), started_listening)
+
+        "set_default_fabric_label" | "commission_with_code" | "commission_on_network" => {
+            Schedule::Ordered(Lane::Fabric)
         }
-        Err(e) => (serde_json::to_string(&ErrorResult::new(cmd.message_id, e.code, e.details)).unwrap(), false),
+
+        _ => Schedule::Concurrent,
+    }
+}
+
+/// The commands of one connection that run in their own task.
+struct Commands {
+    controller: Arc<dyn Controller>,
+    conn: ConnId,
+    replies: mpsc::UnboundedSender<String>,
+    /// Spawned and not yet answered. Counted by the connection loop, which sees
+    /// exactly one reply per task (`execute` also answers for a panic).
+    pending: usize,
+    slots: Arc<Semaphore>,
+    /// Per lane, resolves when the last command that joined it is finished.
+    lanes: HashMap<Lane, oneshot::Receiver<()>>,
+}
+
+impl Commands {
+    fn new(controller: Arc<dyn Controller>, conn: ConnId, replies: mpsc::UnboundedSender<String>) -> Self {
+        Self {
+            controller, conn, replies, pending: 0,
+            slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT)), lanes: HashMap::new(),
+        }
+    }
+
+    /// Starts `cmd` in a detached task that sends its reply to the connection
+    /// loop. Detached on purpose: a client that disconnects must not cancel its
+    /// commands, least of all a commissioning halfway through. Returns a frame
+    /// only when the command is refused instead.
+    fn spawn(&mut self, cmd: CommandMessage, lane: Option<Lane>) -> Option<String> {
+        if self.pending >= MAX_PENDING {
+            tracing::warn!("refusing {}: {MAX_PENDING} commands are already pending on this connection", cmd.command);
+            return Some(error_frame(cmd.message_id, ServerErrorCode::UnknownError,
+                format!("too many commands pending on this connection (limit {MAX_PENDING})")));
+        }
+        self.pending += 1;
+
+        // Never sent on: the receiver resolves when the task drops `done`, which
+        // it also does when it unwinds.
+        let (done, finished) = oneshot::channel::<()>();
+        let previous = lane.and_then(|lane| {
+            // Forget idle lanes, or the map would keep one entry per node id a
+            // client ever sent.
+            self.lanes.retain(|_, last| matches!(last.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+            self.lanes.insert(lane, finished)
+        });
+        let (controller, conn) = (self.controller.clone(), self.conn);
+        let (replies, slots) = (self.replies.clone(), self.slots.clone());
+        tokio::spawn(async move {
+            let _done = done;
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            // Only after its turn has come: a queue of commands for one offline
+            // node must not occupy the slots the other nodes need. The semaphore
+            // is never closed, so this cannot fail.
+            let _slot = slots.acquire_owned().await;
+            let (frame, _ok) = execute(&*controller, conn, cmd).await;
+            if replies.send(frame).is_err() {
+                // The connection closed first. `connection_closed` already ran, so
+                // whatever this command claimed for the connection since then (the
+                // fabric label) would stay claimed forever.
+                controller.connection_closed(conn);
+            }
+        });
+        None
+    }
+}
+
+/// Runs one command to its reply frame, and whether it succeeded. A panicking
+/// handler is answered like any other failure: the client awaits a reply for this
+/// `message_id` without a timeout, so silence would hang it.
+async fn execute(controller: &dyn Controller, conn: ConnId, cmd: CommandMessage) -> (String, bool) {
+    // `AssertUnwindSafe`: the controller stays usable after a panic by design,
+    // see `matter_rs_controller::lock`.
+    match AssertUnwindSafe(controller.handle_command(conn, &cmd)).catch_unwind().await {
+        Ok(Ok(result)) => {
+            (serde_json::to_string(&SuccessResult { message_id: cmd.message_id, result }).unwrap(), true)
+        }
+        Ok(Err(e)) => (error_frame(cmd.message_id, e.code, e.details), false),
+        Err(_) => {
+            tracing::error!("command {} panicked", cmd.command);
+            let details = format!("internal error while handling {}", cmd.command);
+            (error_frame(cmd.message_id, ServerErrorCode::UnknownError, details), false)
+        }
+    }
+}
+
+fn error_frame(message_id: String, code: ServerErrorCode, details: String) -> String {
+    serde_json::to_string(&ErrorResult::new(message_id, code, details)).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn schedule_of(command: &str, args: serde_json::Value) -> Schedule {
+        schedule(&serde_json::from_value(json!({"message_id": "1", "command": command, "args": args})).unwrap())
+    }
+
+    #[test]
+    fn commands_are_ordered_only_where_the_order_matters() {
+        for name in ["start_listening", "set_wifi_credentials", "set_thread_dataset", "get_nodes"] {
+            assert_eq!(schedule_of(name, json!({})), Schedule::Inline, "{name}");
+        }
+        for name in ["device_command", "write_attribute", "interview_node", "remove_node"] {
+            assert_eq!(schedule_of(name, json!({"node_id": 5})), Schedule::Ordered(Lane::Node(5)), "{name}");
+        }
+        for name in ["set_default_fabric_label", "commission_with_code", "commission_on_network"] {
+            assert_eq!(schedule_of(name, json!({})), Schedule::Ordered(Lane::Fabric), "{name}");
+        }
+        // `ping_node` runs for seconds against an address, not a session, so it
+        // must not hold up the node's commands.
+        assert_eq!(schedule_of("ping_node", json!({"node_id": 5})), Schedule::Concurrent);
+        assert_eq!(schedule_of("device_command", json!({"node_id": "x"})), Schedule::Concurrent);
+        assert_eq!(schedule_of("frobnicate", json!({})), Schedule::Concurrent);
     }
 }

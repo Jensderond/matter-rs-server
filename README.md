@@ -81,6 +81,11 @@ looks broken when it is not.
 - `GET /health` -> `{"version", "node_count"}`
 - `ws://host:5580/ws` -> python-matter-server WS API (schema 13)
 
+Commands on one connection run concurrently, so an unreachable node does not hold
+up the rest, and replies can arrive in a different order than the requests (match
+them on `message_id`). Commands for the *same* node do run one at a time, in the
+order sent. A command keeps running when its client disconnects.
+
 The CLI is matterjs-server's. Flags that are out of scope for v1
 (`--bluetooth-adapter`, `--ble-proxy`, `--disable-ota`, `--ota-provider-dir`,
 `--disable-dashboard`, `--enable-test-net-dcl`, `--production-mode`) are accepted,
