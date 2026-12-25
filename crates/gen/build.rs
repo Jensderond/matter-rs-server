@@ -6,12 +6,15 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+/// code, name, input, output, timed
+type Command = (u64, String, Option<String>, Option<String>, bool);
+
 #[derive(Default)]
 struct Cluster {
     name: String,
     code: u64,
     attrs: Vec<(u64, String, String, bool)>,      // code, name, ty, is_list
-    cmds: Vec<(u64, String, Option<String>, Option<String>, bool)>, // code, name, input, output, timed
+    cmds: Vec<Command>,
     structs: Vec<(String, Vec<Field>)>,
     events: Vec<(u64, String, Vec<Field>)>,
 }
@@ -130,7 +133,7 @@ fn parse(src: &str) -> (Vec<Cluster>, Vec<(String, Vec<Field>)>) {
             if line.ends_with('{') { block = Some((Block::Skip, Vec::new())); depth_in_block = 1; }
             continue;
         }
-        if words.iter().any(|w| *w == "event") {
+        if words.contains(&"event") {
             // "critical event StartUp = 0 {" | "fabric_sensitive info event access(read: administer) Foo = 0 {"
             // Qualifiers (critical/info/fabric_sensitive/provisional/...) and an
             // optional access(...) clause may appear between "event" and the

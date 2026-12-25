@@ -680,11 +680,9 @@ mod tests {
     /// read the comment explaining why the guard owns them.
     #[test]
     fn the_subscription_lifetime_maps_are_not_touched_here() {
-        fn assert_expected_caches(
-            _f: fn(&mut HashMap<u64, u64>, &mut HashMap<u64, Vec<String>>, &mut PendingReports, u64),
-        ) {
-        }
-        assert_expected_caches(forget_node);
+        type ExpectedCaches =
+            fn(&mut HashMap<u64, u64>, &mut HashMap<u64, Vec<String>>, &mut PendingReports, u64);
+        let _: ExpectedCaches = forget_node;
     }
 
     #[test]
