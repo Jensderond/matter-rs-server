@@ -1,0 +1,44 @@
+[
+  {
+    "name": "DoorLock.LockDoor without a PIN",
+    "why": "PINCode is optional, not nullable: HA's null means absent, and CHIP devices reject TLV Null there",
+    "cluster": 257, "command": "LockDoor",
+    "payload": {"PINCode": null},
+    "tlv": "15 18"
+  },
+  {
+    "name": "ValveConfigurationAndControl.Open with both fields null",
+    "why": "openDuration is optional AND nullable, so its null is sent (34 00); targetLevel is only optional, so it is omitted",
+    "cluster": 129, "command": "Open",
+    "payload": {"openDuration": null, "targetLevel": null},
+    "tlv": "15 34 00 18"
+  },
+  {
+    "name": "TemperatureControl.SetTemperature by temperature",
+    "why": "targetTemperature is a signed 16-bit 0.01 C value: 400 = 0x0190; the unused level is omitted",
+    "cluster": 86, "command": "SetTemperature",
+    "payload": {"targetTemperature": 400, "targetTemperatureLevel": null},
+    "tlv": "15 21 00 90 01 18"
+  },
+  {
+    "name": "WindowCovering.GoToLiftPercentage with HA's \"ignored\" member",
+    "why": "'ignored' is not in the IDL; a null there is skipped. 5000 = 0x1388",
+    "cluster": 258, "command": "GoToLiftPercentage",
+    "payload": {"liftPercent100thsValue": 5000, "ignored": null},
+    "tlv": "15 25 00 88 13 18"
+  },
+  {
+    "name": "LevelControl.MoveToLevel with a null transitionTime",
+    "why": "transitionTime is nullable, so TLV Null is the value (\"as fast as possible\") and must stay",
+    "cluster": 8, "command": "MoveToLevel",
+    "payload": {"level": 100, "transitionTime": null, "optionsMask": 0, "optionsOverride": 0},
+    "tlv": "15 24 00 64 34 01 24 02 00 24 03 00 18"
+  },
+  {
+    "name": "TimeSynchronization.SetUTCTime",
+    "why": "UTCTime is epoch_us and crosses raw: 851947200000000 us after 2000-01-01 = 0x000306d76a393000 (2026-12-30T12:00:00Z)",
+    "cluster": 56, "command": "SetUTCTime",
+    "payload": {"UTCTime": 851947200000000, "granularity": 3, "timeSource": null},
+    "tlv": "15 27 00 00 30 39 6a d7 06 03 00 24 01 03 18"
+  }
+]
