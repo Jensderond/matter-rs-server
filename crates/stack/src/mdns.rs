@@ -115,7 +115,8 @@ async fn run_builtin_mdns<C: Crypto>(
         .map_err(|e| iface_error(format!("enumerating network interfaces failed: {e}")))?;
     tracing::debug!("available network interfaces: {all:?}");
 
-    let selected = select_interface(&all, iface)?;
+    let default_route = if iface.is_none() { default_route_interface() } else { None };
+    let selected = select_interface(&all, iface, default_route.as_deref())?;
     tracing::info!(
         "using network interface {} with {}/{} for mDNS",
         selected.name,
@@ -190,15 +191,21 @@ fn is_unicast_link_local(ip: std::net::Ipv6Addr) -> bool {
 /// wrong addresses, which is exactly what the operator passed the flag to
 /// prevent.
 ///
-/// Otherwise: an interface that has *both* an IPv6 and a non-loopback IPv4
-/// address, preferring link-local IPv6 — that combination is the strongest
-/// available signal for "the real LAN interface", since docker/virtual
-/// interfaces are typically IPv4-only. The last resort is any non-loopback
+/// Otherwise the interface of the default route, which on a home network is the
+/// one that leads to the LAN. A tunnel is skipped: with a VPN that takes all
+/// traffic, the default route says nothing about where the devices are.
+///
+/// Failing that, an interface that has *both* an IPv6 and a non-loopback IPv4
+/// address, preferring link-local IPv6. The last resort is any non-loopback
 /// `eth*`/`eno*`, which gives a usable IPv4-only advertisement.
 ///
-/// Takes the interface list rather than calling `get_if_addrs` so the choice is
+/// Takes the interfaces and the route rather than looking them up, so the choice is
 /// testable without a network.
-fn select_interface(all: &[if_addrs::Interface], forced: Option<&str>) -> Result<Iface, Error> {
+fn select_interface(
+    all: &[if_addrs::Interface],
+    forced: Option<&str>,
+    default_route: Option<&str>,
+) -> Result<Iface, Error> {
     if let Some(forced) = forced {
         let v4 = all.iter().find_map(|ia| match ia.addr {
             if_addrs::IfAddr::V4(ref v4) if ia.name == forced => Some((v4.ip, ia.index.unwrap_or(0))),
@@ -218,6 +225,24 @@ fn select_interface(all: &[if_addrs::Interface], forced: Option<&str>) -> Result
             index,
         });
     }
+
+    let on_default_route = || {
+        let name = default_route?;
+        let mut addrs = all.iter().filter(|ia| ia.name == name && !ia.is_p2p).peekable();
+        let index = addrs.peek()?.index.unwrap_or(0);
+        let (mut ipv4, mut ipv6) = (None, std::net::Ipv6Addr::UNSPECIFIED);
+        for ia in addrs {
+            match ia.addr {
+                if_addrs::IfAddr::V4(ref v4) => ipv4 = ipv4.or(Some(v4.ip)),
+                if_addrs::IfAddr::V6(ref v6) => {
+                    if ipv6.is_unspecified() || (is_unicast_link_local(v6.ip) && !is_unicast_link_local(ipv6)) {
+                        ipv6 = v6.ip;
+                    }
+                }
+            }
+        }
+        Some(Iface { name: name.to_string(), ipv4: ipv4?, ipv6, index })
+    };
 
     let find_ipv6_candidate = |ipv6_filter: fn(std::net::Ipv6Addr) -> bool| {
         all.iter()
@@ -261,7 +286,8 @@ fn select_interface(all: &[if_addrs::Interface], forced: Option<&str>) -> Result
             .next()
     };
 
-    find_ipv6_candidate(is_unicast_link_local)
+    on_default_route()
+        .or_else(|| find_ipv6_candidate(is_unicast_link_local))
         .or_else(|| find_ipv6_candidate(|_| true))
         .or_else(|| {
             find_fallback_candidate().inspect(|_| {
@@ -269,6 +295,28 @@ fn select_interface(all: &[if_addrs::Interface], forced: Option<&str>) -> Result
             })
         })
         .ok_or_else(|| iface_error("no network interface suitable for mDNS".to_string()))
+}
+
+/// The interface of the IPv4 default route. `None` when there is none, and on
+/// systems without `/proc`.
+fn default_route_interface() -> Option<String> {
+    default_route_in(&std::fs::read_to_string("/proc/net/route").ok()?)
+}
+
+/// `/proc/net/route` has a heading and then one route a line: interface,
+/// destination, gateway, flags, refcount, use, metric, mask. The default route has
+/// destination and mask 0; of several, the kernel uses the one with the lowest metric.
+fn default_route_in(table: &str) -> Option<String> {
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let is_default = f.get(1) == Some(&"00000000") && f.get(7) == Some(&"00000000");
+            is_default.then(|| Some((f.get(6)?.parse::<u32>().ok()?, f[0].to_string())))?
+        })
+        .min_by_key(|(metric, _)| *metric)
+        .map(|(_, name)| name)
 }
 
 #[cfg(test)]
@@ -333,7 +381,7 @@ mod tests {
     #[test]
     fn an_interface_error_says_what_is_wrong() {
         let all = [v6("eth0", "fe80::1".parse().expect("literal"), 2)];
-        let e = select_interface(&all, Some("eth0")).expect_err("no IPv4 address yet");
+        let e = select_interface(&all, Some("eth0"), None).expect_err("no IPv4 address yet");
         assert_eq!(
             e.to_string(),
             "StdIoError: --primary-interface eth0 not found or has no IPv4 address"
@@ -358,10 +406,57 @@ mod tests {
             v4("eth0", V4::new(192, 168, 1, 10), 2),
             v6("eth0", "fe80::1".parse().expect("literal"), 2),
         ];
-        let picked = select_interface(&all, None).expect("a dual-stack interface exists");
+        let picked = select_interface(&all, None, None).expect("a dual-stack interface exists");
         assert_eq!(picked.name, "eth0");
         assert_eq!(picked.ipv4, V4::new(192, 168, 1, 10));
         assert_eq!(picked.index, 2);
+    }
+
+    /// Docker gives its bridges a link-local IPv6 address once a container is up, so
+    /// that alone does not tell a bridge from the LAN.
+    #[test]
+    fn the_default_route_beats_a_bridge_with_ipv6() {
+        let ll = "fe80::2".parse().expect("literal");
+        let all = [
+            v4("docker0", V4::new(172, 17, 0, 1), 3),
+            v6("docker0", "fe80::1".parse().expect("literal"), 3),
+            v6("enp3s0", "2001:db8::1".parse().expect("literal"), 2),
+            v6("enp3s0", ll, 2),
+            v4("enp3s0", V4::new(192, 168, 1, 10), 2),
+        ];
+        let picked = select_interface(&all, None, Some("enp3s0")).expect("a usable interface");
+        assert_eq!((picked.name.as_str(), picked.ipv6, picked.index), ("enp3s0", ll, 2));
+        // What was picked before, and still is without a default route.
+        assert_eq!(select_interface(&all, None, None).expect("a candidate").name, "docker0");
+        // An explicit choice still wins.
+        let forced = select_interface(&all, Some("docker0"), Some("enp3s0")).expect("it exists");
+        assert_eq!(forced.name, "docker0");
+    }
+
+    #[test]
+    fn a_default_route_through_a_tunnel_or_without_ipv4_is_not_the_lan() {
+        let mut tunnel = v4("wg0", V4::new(10, 8, 0, 2), 9);
+        tunnel.is_p2p = true;
+        let all = [
+            tunnel,
+            v6("enp4s0", "fe80::3".parse().expect("literal"), 4),
+            v4("eth0", V4::new(192, 168, 1, 10), 2),
+        ];
+        for route in ["wg0", "enp4s0", "gone0"] {
+            assert_eq!(select_interface(&all, None, Some(route)).expect("eth0").ipv4, V4::new(192, 168, 1, 10));
+        }
+    }
+
+    #[test]
+    fn the_default_route_is_the_one_with_the_lowest_metric() {
+        let table = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+            docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n\
+            wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
+            eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+            tun0\t00000000\t00000000\t0001\t0\t0\t0\t00000080\t0\t0\t0\n";
+        assert_eq!(default_route_in(table).as_deref(), Some("eth0"));
+        assert_eq!(default_route_in("Iface\tDestination\n"), None);
+        assert_eq!(default_route_in(""), None);
     }
 
     /// A global IPv6 address is second choice, not no choice.
@@ -371,7 +466,7 @@ mod tests {
             v4("eth0", V4::new(192, 168, 1, 10), 2),
             v6("eth0", "2001:db8::1".parse().expect("literal"), 2),
         ];
-        let picked = select_interface(&all, None).expect("a dual-stack interface exists");
+        let picked = select_interface(&all, None, None).expect("a dual-stack interface exists");
         assert_eq!(picked.ipv6, "2001:db8::1".parse::<V6>().expect("literal"));
     }
 
@@ -383,7 +478,7 @@ mod tests {
             v4("docker0", V4::new(172, 17, 0, 1), 3),
             v4("eth0", V4::new(192, 168, 1, 10), 2),
         ];
-        let picked = select_interface(&all, None).expect("eth0 is a fallback candidate");
+        let picked = select_interface(&all, None, None).expect("eth0 is a fallback candidate");
         assert_eq!(picked.name, "eth0");
         assert_eq!(picked.ipv6, V6::UNSPECIFIED);
     }
@@ -391,7 +486,7 @@ mod tests {
     #[test]
     fn nothing_usable_is_an_error_not_a_loopback_advertisement() {
         let all = [v4("lo", V4::LOCALHOST, 1)];
-        let e = select_interface(&all, None).expect_err("loopback is not usable for mDNS");
+        let e = select_interface(&all, None, None).expect_err("loopback is not usable for mDNS");
         assert_eq!(e.code(), ErrorCode::StdIoError);
     }
 
@@ -403,7 +498,7 @@ mod tests {
             v4("wlan0", V4::new(10, 0, 0, 5), 4),
         ];
         // wlan0 has no IPv6 at all, so the heuristic would never pick it.
-        let picked = select_interface(&all, Some("wlan0")).expect("wlan0 has an IPv4 address");
+        let picked = select_interface(&all, Some("wlan0"), None).expect("wlan0 has an IPv4 address");
         assert_eq!(picked.name, "wlan0");
         assert_eq!(picked.ipv4, V4::new(10, 0, 0, 5));
         assert_eq!(picked.ipv6, V6::UNSPECIFIED);
@@ -418,7 +513,7 @@ mod tests {
             v4("eth0", V4::new(192, 168, 1, 10), 2),
             v6("eth0", "fe80::1".parse().expect("literal"), 2),
         ];
-        let e = select_interface(&all, Some("eth1")).expect_err("eth1 does not exist");
+        let e = select_interface(&all, Some("eth1"), None).expect_err("eth1 does not exist");
         assert_eq!(e.code(), ErrorCode::StdIoError);
     }
 
@@ -427,6 +522,6 @@ mod tests {
     #[test]
     fn a_primary_interface_without_ipv4_is_rejected() {
         let all = [v6("eth0", "fe80::1".parse().expect("literal"), 2)];
-        select_interface(&all, Some("eth0")).expect_err("no IPv4 address to advertise");
+        select_interface(&all, Some("eth0"), None).expect_err("no IPv4 address to advertise");
     }
 }
