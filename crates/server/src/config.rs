@@ -10,6 +10,16 @@ fn dirs_next_home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// matterjs-server's booleans: a flag without a value is `true`, and the values
+/// are for the environment, where a flag cannot be left out.
+fn parse_bool(value: &str) -> Result<bool, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" | "" => Ok(false),
+        _ => Err("use true/false, 1/0, yes/no, or on/off".into()),
+    }
+}
+
 /// CLI compatible with matterjs-server's (docs/cli.md there). Out-of-scope
 /// flags are accepted + warned + ignored so existing unit files keep starting.
 #[derive(Debug, Parser)]
@@ -52,19 +62,41 @@ pub struct Config {
     #[arg(long = "default-fabric-label", env = "DEFAULT_FABRIC_LABEL")]
     pub default_fabric_label: Option<String>,
 
+    /// Do not look for firmware updates or serve them to devices.
+    #[arg(long = "disable-ota", env = "DISABLE_OTA", default_value = "false", num_args = 0..=1, default_missing_value = "true",
+          action = clap::ArgAction::Set, value_parser = parse_bool)]
+    pub disable_ota: bool,
+
+    /// Firmware images to import at startup. Needs --enable-test-net-dcl.
+    #[arg(long = "ota-provider-dir", env = "OTA_PROVIDER_DIR")]
+    pub ota_provider_dir: Option<PathBuf>,
+
+    /// Uploads that may be waiting or running at the same time.
+    #[arg(long = "ota-upload-max-in-flight", env = "OTA_UPLOAD_MAX_IN_FLIGHT", default_value_t = 5,
+          value_parser = clap::value_parser!(u32).range(1..))]
+    pub ota_upload_max_in_flight: u32,
+
+    #[arg(long = "ota-upload-max-size-mb", env = "OTA_UPLOAD_MAX_SIZE_MB", default_value_t = 64,
+          value_parser = clap::value_parser!(u32).range(1..))]
+    pub ota_upload_max_size_mb: u32,
+
+    /// Also offer uncertified firmware: from the DCL's test net, and images of your own.
+    #[arg(long = "enable-test-net-dcl", env = "ENABLE_TEST_NET_DCL", default_value = "false", num_args = 0..=1, default_missing_value = "true",
+          action = clap::ArgAction::Set, value_parser = parse_bool)]
+    pub enable_test_net_dcl: bool,
+
+    /// Never contact the DCL, the public registry of vendors and firmware.
+    #[arg(long = "dcl-offline", env = "DCL_OFFLINE", default_value = "false", num_args = 0..=1, default_missing_value = "true",
+          action = clap::ArgAction::Set, value_parser = parse_bool)]
+    pub dcl_offline: bool,
+
     // ---- accepted-but-ignored (out of scope in v1; see design spec) ----
     #[arg(long = "bluetooth-adapter", env = "BLUETOOTH_ADAPTER", hide = true)]
     pub bluetooth_adapter: Option<u32>,
     #[arg(long = "ble-proxy", env = "BLE_PROXY", hide = true, default_value_t = false)]
     pub ble_proxy: bool,
-    #[arg(long = "disable-ota", hide = true, default_value_t = false)]
-    pub disable_ota: bool,
-    #[arg(long = "ota-provider-dir", hide = true)]
-    pub ota_provider_dir: Option<PathBuf>,
     #[arg(long = "disable-dashboard", hide = true, default_value_t = false)]
     pub disable_dashboard: bool,
-    #[arg(long = "enable-test-net-dcl", hide = true, default_value_t = false)]
-    pub enable_test_net_dcl: bool,
     #[arg(long = "production-mode", hide = true, default_value_t = false)]
     pub production_mode: bool,
 }
@@ -75,10 +107,7 @@ impl Config {
         let mut ignored: Vec<&str> = Vec::new();
         if self.bluetooth_adapter.is_some() { ignored.push("--bluetooth-adapter"); }
         if self.ble_proxy { ignored.push("--ble-proxy"); }
-        if self.disable_ota { ignored.push("--disable-ota"); }
-        if self.ota_provider_dir.is_some() { ignored.push("--ota-provider-dir"); }
         if self.disable_dashboard { ignored.push("--disable-dashboard"); }
-        if self.enable_test_net_dcl { ignored.push("--enable-test-net-dcl"); }
         if self.production_mode { ignored.push("--production-mode"); }
         for flag in ignored {
             tracing::warn!("{flag} is not supported by matter-rs-server v1 and is ignored");
@@ -108,6 +137,12 @@ mod tests {
         "DEFAULT_FABRIC_LABEL",
         "BLUETOOTH_ADAPTER",
         "BLE_PROXY",
+        "DISABLE_OTA",
+        "OTA_PROVIDER_DIR",
+        "OTA_UPLOAD_MAX_IN_FLIGHT",
+        "OTA_UPLOAD_MAX_SIZE_MB",
+        "ENABLE_TEST_NET_DCL",
+        "DCL_OFFLINE",
     ];
 
     /// Clears every `Config` env binding, then runs `f` while holding
@@ -164,14 +199,35 @@ mod tests {
                 "matter-rs-server",
                 "--bluetooth-adapter", "0",
                 "--ble-proxy",
-                "--disable-ota",
-                "--ota-provider-dir", "/tmp/ota",
                 "--disable-dashboard",
-                "--enable-test-net-dcl",
                 "--production-mode",
             ])
             .unwrap();
             assert!(c.ble_proxy); // captured, warned about at startup, never acted on
+        });
+    }
+
+    #[test]
+    fn update_flags_match_matterjs_server() {
+        with_clean_env(|| {
+            let parse = |args: &[&str]| Config::try_parse_from([&["matter-rs-server"], args].concat());
+            let c = parse(&[]).unwrap();
+            assert!(!c.disable_ota && !c.enable_test_net_dcl && !c.dcl_offline && c.ota_provider_dir.is_none());
+            assert_eq!((c.ota_upload_max_in_flight, c.ota_upload_max_size_mb), (5, 64));
+
+            let c = parse(&["--enable-test-net-dcl", "--disable-ota", "no", "--dcl-offline", "--port", "1",
+                            "--ota-provider-dir", "/ota", "--ota-upload-max-size-mb", "8"]).unwrap();
+            assert!(c.enable_test_net_dcl && !c.disable_ota && c.dcl_offline);
+            assert_eq!((c.port, c.ota_upload_max_size_mb), (1, 8));
+            for bad in ["--disable-ota=maybe", "--ota-upload-max-in-flight=0", "--ota-upload-max-size-mb=x"] {
+                assert!(parse(&[bad]).is_err(), "{bad}");
+            }
+
+            for (value, expected) in [("1", true), ("Yes", true), ("off", false), ("", false)] {
+                std::env::set_var("DISABLE_OTA", value);
+                assert_eq!(parse(&[]).unwrap().disable_ota, expected, "{value:?}");
+            }
+            std::env::remove_var("DISABLE_OTA");
         });
     }
 
