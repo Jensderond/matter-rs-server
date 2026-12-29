@@ -3,18 +3,28 @@
 This page lists what matter-rs-server does not do, and where it differs from
 matterjs-server.
 
+## Little Tested on Real Devices
+
+Wi-Fi and Thread devices were tested with version 0.1.0. We tested what came
+after that with virtual devices only: Bluetooth, firmware updates, battery
+devices, the network map, time synchronization, and the functions of single
+makers. The page of each function says what was tested and how. If something
+does not work with your device, please
+[open an issue](https://github.com/Jensderond/matter-rs-server/issues).
+
 ## Missing Features
 
 If you need one of these, keep using matterjs-server for now:
 
-- **Bluetooth** — The server cannot pair a device over Bluetooth. The Home
-  Assistant app on your phone can, and then hands the device to the server.
-- **Firmware updates** — Update devices with the app of their maker.
+- **Cameras** — The server cannot show the picture of a Matter camera or
+  doorbell.
 - **Attestation** — The server does not check whether a device is genuine and
   certified. It accepts any device you give it the code of.
 - **Dashboard** — There is no web page to look at devices.
-- **Names of new makers** — The names of makers are built in, so one that is
-  newer than the release has no name.
+- **Thread diagnostics without a REST API** — They need a border router that has
+  one, see [Network Map](network-map.md#border-routers-and-thread-diagnostics).
+- **Subscriptions of your own** — The commands `subscribe` and `unsubscribe` do
+  not exist. The server always subscribes to everything.
 
 ## Technical Limitations
 
@@ -58,12 +68,10 @@ These are deliberate, so discuss a change to them first:
    `console_loglevel` when `--log-file` is set and is `null` otherwise; there is
    no independent per-sink level. It replaces any `RUST_LOG` directives, which
    at startup do take precedence over `--log-level`.
-4. **`discover` / `discover_commissionable_nodes` return instance name + address
-   only.** rs-matter's browse does not expose the mDNS TXT metadata, so every
-   other field carries Node's own default (`host_name: "000000000000"`,
-   `vendor_id: -1`, `product_id: -1`, …) rather than the device's real value.
+4. **`discover` / `discover_commissionable_nodes` find at most 6 devices**, and
+   only those in pairing mode. See [Finding Devices](discovery.md).
 5. **No backpressure send-classes.** Node's reliable/ordered/coalescable event
    classes stay deferred; the WS API fans out over one broadcast channel, so a
    slow client drops events (with a warning) instead of being throttled.
-6. **`get_vendor_names` is the static CSA table only** — 1245 entries compiled
-   in, no DCL lookup, so a vendor id newer than the table has no name.
+6. **Device attestation is skipped**, also with `--certificates-dir`. See
+   [Options That Do Nothing](ignored-options.md).

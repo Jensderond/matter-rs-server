@@ -1,6 +1,6 @@
-# Vendor clusters, polling and test nodes
+# Vendor Clusters, Polling, and Test Nodes
 
-## Vendor clusters
+## Vendor Clusters
 
 Some manufacturers put functions in clusters of their own, which are not in the
 Matter specification. The server knows the ones matterjs-server knows: Aqara,
@@ -42,7 +42,7 @@ without the standard cluster for power measurement. Eve plugs with newer
 firmware have that cluster and report through it. A device that is not connected
 is skipped.
 
-## Test nodes
+## Test Nodes
 
 `import_test_node` adds the devices from a diagnostics file, to see how Home
 Assistant shows a device you do not have. Its `dump` argument is the text of the
@@ -64,7 +64,7 @@ too. The server never contacts a device for them:
 - Commands that make no sense for them, such as `open_commissioning_window`,
   fail with "Node … does not exist".
 
-## What was tested
+## What Was Tested
 
 | Part                                                   | Real devices | Virtual device (matter.js) | Unit tests                   |
 | ------------------------------------------------------ | ------------ | -------------------------- | ---------------------------- |

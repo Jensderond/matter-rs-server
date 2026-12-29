@@ -10,7 +10,8 @@ from the older Python Matter Server.
 > [!IMPORTANT]
 >
 > We have tested this with virtual devices only, with data from matterjs-server
-> 1.4.0 and 1.6.2. We have not tested data from 0.x, or with several fabrics.
+> 1.4.0 and 1.6.2, and with the older `file` format that versions before 0.7.0
+> used. We have not tested data with several fabrics.
 
 It cannot move:
 
@@ -18,8 +19,11 @@ It cannot move:
   updating matterjs-server. The tool says so and writes nothing.
 - **Data of the Python Matter Server that matterjs-server never opened** — Run
   matterjs-server on it once.
-- **Wi-Fi and Thread credentials** — Home Assistant or its app provides them
-  again when you add a device that needs them.
+- **A SQLite store** — matterjs-server only makes one with
+  `MATTER_STORAGE_DRIVER=sqlite`. Start it once without that variable, version
+  0.7.0 or newer, and it converts its data by itself.
+
+Stored Wi-Fi and Thread credentials move along with your devices.
 
 ## With Docker
 
@@ -87,6 +91,22 @@ and that you have done steps 1 and 2 of
    systemctl daemon-reload
    systemctl enable --now matter-rs-server
    ```
+
+## Importing on the First Start
+
+The server can also do the move itself, when it starts for the first time. There
+is no trial run then. Use this for automated installations.
+
+Stop matterjs-server, and start the new server with `--import-matterjs` and the
+directory of the old data, or with the variable `IMPORT_MATTERJS`. The user of
+the server must be able to read that directory, which in Docker is user 65532.
+
+- **It runs once** — As soon as the server has data of its own, the option does
+  nothing. You can leave it or remove it.
+- **It never starts empty** — If something is wrong with the old data, the
+  server stops with the reason, rather than make a new network without your
+  devices.
+- **The log lists every device** — Compare the list with your devices.
 
 ## Checking the Result
 

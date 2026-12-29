@@ -22,6 +22,11 @@ The virtual-device acceptance test is `#[ignore]`d and additionally gated on
 MRS_E2E=1 cargo test -p matter-rs-server --test e2e_virtual -- --ignored --nocapture
 ```
 
+There are more of these, each for one function: `e2e_ble` (Bluetooth), `e2e_ota`
+(firmware updates), `e2e_icd` (battery devices), and `e2e_network` (the network
+map). On a system without IPv6, also set
+`NODE_OPTIONS="--require $PWD/scripts/matterjs-without-ipv6.cjs"`.
+
 `MRS_E2E_INTERFACE` overrides the interface it passes (default `en0`).
 `scripts/e2e-virtual-device.md` is the manual runbook and the authoritative
 gate.

@@ -53,11 +53,16 @@ sudo sysctl --system
 
 Allow these in the firewall:
 
-| Port              | From                | For                                       |
-| ----------------- | ------------------- | ----------------------------------------- |
-| TCP 5580          | Home Assistant only | The WebSocket API                         |
-| UDP 5353          | Your network        | Finding devices (mDNS)                    |
-| UDP, replies only | Your devices        | Matter, from a port that differs each run |
+| Port          | From                | For                                     |
+| ------------- | ------------------- | --------------------------------------- |
+| TCP 5580      | Home Assistant only | The WebSocket API                       |
+| UDP 5353      | Your network        | Finding devices (mDNS)                  |
+| UDP, any port | Your devices        | Matter, on a port that differs each run |
+
+Most devices only answer the server. A firmware update, and a battery device
+that reports that it is awake, begin on the side of the device. Those need UDP
+open for all ports from your devices, as the server uses another port after each
+start.
 
 You do not have to forward ports on your router. The server shares port 5353
 with other programs, such as Avahi. `--listen-address` and `--port` only affect

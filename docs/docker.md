@@ -43,12 +43,15 @@ Thread devices also need a setting on the host itself, not in the container. See
 Set these under `environment` in the compose file, then run
 `docker compose up -d` again:
 
-| Variable            | Meaning                                     | Default                      |
-| ------------------- | ------------------------------------------- | ---------------------------- |
-| `PRIMARY_INTERFACE` | Network interface your devices are on       | The one of the default route |
-| `LISTEN_ADDRESS`    | IP address on which Home Assistant connects | All addresses                |
-| `PORT`              | Port on which Home Assistant connects       | `5580`                       |
-| `LOG_LEVEL`         | `error`, `warning`, `info`, or `debug`      | `info`                       |
+| Variable            | Meaning                                                      | Default                      |
+| ------------------- | ------------------------------------------------------------ | ---------------------------- |
+| `PRIMARY_INTERFACE` | Network interface your devices are on                        | The one of the default route |
+| `LISTEN_ADDRESS`    | IP address on which Home Assistant connects                  | All addresses                |
+| `BLE_PROXY`         | `true` to pair over Bluetooth, see [Bluetooth](bluetooth.md) | Off                          |
+| `ENABLE_TIME_SYNC`  | `true` to give your devices the time                         | Off                          |
+| `TZ`                | Time zone for that, such as `Europe/Amsterdam`               | UTC                          |
+| `PORT`              | Port on which Home Assistant connects                        | `5580`                       |
+| `LOG_LEVEL`         | `error`, `warning`, `info`, or `debug`                       | `info`                       |
 
 Options without a variable, such as `--allowed-origin`, go under `command`. See
 [Configuration](configuration.md) for all of them.

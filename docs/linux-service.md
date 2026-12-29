@@ -10,7 +10,7 @@ programs for x86-64 and 64-bit ARM that need nothing else installed. Download
 and check them:
 
 ```bash
-VERSION=0.1.0
+VERSION=0.2.0
 NAME=matter-rs-server-v$VERSION-$(uname -m)-unknown-linux-musl
 URL=https://github.com/Jensderond/matter-rs-server/releases/download/v$VERSION
 curl -fLO "$URL/$NAME.tar.gz"

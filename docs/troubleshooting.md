@@ -32,7 +32,8 @@ The server and the device must be on the same network. Check these:
   interface.
 - **Guest networks and VLANs** — Devices on another network cannot be found.
 - **Bluetooth** — A device straight out of the box has no network yet. Add it
-  with the Home Assistant app on your phone, not with a code in the server.
+  with the Home Assistant app on your phone, or let the server use
+  [Bluetooth](bluetooth.md).
 
 ## A Thread Device Stays Unavailable
 
@@ -46,13 +47,22 @@ border router announces. This is the default, and the most common cause.
 A firewall that forgets the connection between two messages causes this. See
 [Keeping Connections Open](networking.md#keeping-connections-open).
 
+If it runs on a battery, see [Battery Devices](battery-devices.md): the firewall
+may stop its messages, or it is asleep.
+
+## A Firmware Update Does Not Start
+
+The device fetches the firmware from the server. A firewall must let your
+devices reach the server on any UDP port, see [Networking](networking.md#ports).
+A device may also wait ten minutes, and one on a battery much longer.
+
 ## The Server Does Not Start
 
 The last lines of the log give the reason. Common ones:
 
 - **`Permission denied`** — The data belongs to another user. In Docker that
   must be user 65532, see [Docker](docker.md#backing-up).
-- **An unknown option** — Not every option of matterjs-server exists here, see
+- **An unknown option** — See the list of options in
   [Configuration](configuration.md).
 - **`server.json` cannot be read** — Restore it from a backup. Do not delete it:
   it has the keys of your network, and without them every device must be paired

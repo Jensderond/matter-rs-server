@@ -11,12 +11,32 @@ need also have an environment variable:
 | Option                           | Variable                       | Default                      |
 | -------------------------------- | ------------------------------ | ---------------------------- |
 | `--storage-path`                 | `STORAGE_PATH`                 | `~/.matter_server`           |
+| `--import-matterjs`              | `IMPORT_MATTERJS`              | None                         |
 | `--primary-interface`            | `PRIMARY_INTERFACE`            | The one of the default route |
 | `--listen-address`               | `LISTEN_ADDRESS`               | All addresses                |
 | `--port`                         | `PORT`                         | `5580`                       |
 | `--log-level`                    | `LOG_LEVEL`                    | `info`                       |
 | `--allowed-origin`               | None                           | None                         |
+| `--ble-proxy`                    | `BLE_PROXY`                    | Off                          |
+| `--bluetooth-adapter`            | `BLUETOOTH_ADAPTER`            | None                         |
+| `--enable-time-sync`             | `ENABLE_TIME_SYNC`             | Off                          |
+| `--disable-ota`                  | `DISABLE_OTA`                  | Off                          |
+| `--dcl-offline`                  | `DCL_OFFLINE`                  | Off                          |
+| `--disable-thread-diagnostics`   | `DISABLE_THREAD_DIAGNOSTICS`   | Off                          |
 | `--custom-cluster-poll-interval` | `CUSTOM_CLUSTER_POLL_INTERVAL` | `60`                         |
+
+These pages explain the options of one function:
+[Moving from matterjs-server](migration.md),
+[Pairing over Bluetooth](bluetooth.md), [Time Synchronization](time-sync.md),
+[Firmware Updates](firmware-updates.md), [Network Map](network-map.md), and
+[Vendor Clusters and Test Nodes](vendor-clusters-and-test-nodes.md).
+
+An option that is on or off also takes a value: `true` or `false`, `1` or `0`,
+`yes` or `no`, `on` or `off`.
+
+`--listen-address` takes an IP address or the name of a network interface, which
+stands for all its addresses. Repeat it, or separate values with a comma, for
+more than one.
 
 `matter-rs-server --health-check` asks the server that already runs on this
 machine for its health, with the same `--port` and `--listen-address`. It ends
@@ -24,11 +44,15 @@ with exit code 1 if there is no answer.
 
 ## Endpoints
 
-The server has two:
+The server has these:
 
 - **`GET /health`** — The version and the number of devices, as JSON
 - **`/ws`** — The WebSocket API of python-matter-server, schema 13, with some
   [additions](websocket-api-additions.md)
+- **`/ble`** — For programs that lend the server their Bluetooth, only with
+  [`--ble-proxy`](bluetooth.md)
+- **`/ota-upload/<id>`** — For
+  [firmware images of your own](firmware-updates.md#images-of-your-own)
 
 Commands on one connection run concurrently, so an unreachable node does not
 hold up the rest, and replies can arrive in a different order than the requests
@@ -38,17 +62,13 @@ its queued ones are dropped.
 
 ## Options of matterjs-server
 
-The options follow those of matterjs-server. The ones for features that do not
-exist here (`--bluetooth-adapter`, `--ble-proxy`, `--disable-ota`,
-`--ota-provider-dir`, `--disable-dashboard`, `--enable-test-net-dcl`,
-`--production-mode`) are accepted, warned about once at startup and ignored.
+The options follow those of matterjs-server, so that its start command also
+works here. A few are accepted but do nothing: `--disable-dashboard`,
+`--production-mode`, `--certificates-dir`, `--revocation-sets-dir`,
+`--disable-dcl-seed`, and `--disable-auto-subscription`. The log has a warning
+about each.
 
-Any other flag stops the server at startup, so remove these from an existing
-unit file: `--dcl-offline`, `--disable-dcl-seed`, `--certificates-dir`,
-`--revocation-sets-dir`, `--enable-time-sync`, `--disable-thread-diagnostics`,
-`--thread-rest-probe-port`, `--disable-auto-subscription`,
-`--ota-upload-max-in-flight` and `--ota-upload-max-size-mb`. `--listen-address`
-takes IP addresses only, not interface names or socket paths.
+[Follow this link to read what happens instead of the ignored options.](ignored-options.md)
 
 ## Access from Web Pages
 
@@ -85,15 +105,17 @@ then runs over IPv6. There is no automatic choice by default route on macOS.
 
 Everything lives under `--storage-path` (default `~/.matter_server`), JSON,
 written atomically (temp file + rename). The files with key material,
-`server.json` and `config.json`, are `0600`. rs-matter writes the files in
-`sessions/`, which hold CASE shared secrets, with the default umask, so that
-directory is made `0700` on every start.
+`server.json`, `config.json` and those in `icd/`, are `0600`. rs-matter writes
+the files in `sessions/`, which hold CASE shared secrets, with the default
+umask, so that directory is made `0700` on every start.
 
 ```text
 server.json      fabric identity: CA private key, RCAC, controller key + NOC, IPK
 config.json      fabric_label, next_node_id, wifi_credentials, thread_datasets
 nodes/<id>.json  one file per commissioned node: dates, device fabric index,
                  addresses, and the last full attribute snapshot
+icd/<id>.json    the key and counter of a registered battery device
+ota/             downloaded and uploaded firmware images
 sessions/        rs-matter's DirKvBlobStore: CASE resumption records (its fabric slots
                  stay empty: `server.json` owns the fabric)
 ```

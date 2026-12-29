@@ -5,9 +5,9 @@ measurement.
 
 | Devices          | matter-rs-server | matterjs-server 1.6.2 |
 | ---------------- | ---------------: | --------------------: |
-| None             |          6.7 MiB |             184.0 MiB |
-| 10 on/off lights |          8.1 MiB |             195.8 MiB |
-| 40 on/off lights |         12.0 MiB |          Not measured |
+| None             |         11.0 MiB |             184.0 MiB |
+| 10 on/off lights |         14.0 MiB |             195.8 MiB |
+| 40 on/off lights |         16.8 MiB |          Not measured |
 
 The figures are the resident memory (`VmRSS`) of the server process, on x86-64
 Linux on 29 December 2026. Both servers had their default settings, plus
@@ -16,14 +16,15 @@ virtual devices otherwise. matterjs-server ran on Node.js 24. We measured each
 case once: without devices about a minute after the start, with 10 lights 30
 seconds after the last one was paired, and with 40 lights after 60 seconds.
 
+Of the 14 MiB with 10 lights, 4 MiB is data. Most of the rest is the program
+itself, which Linux can drop from memory and read again when it needs the space.
+
 Keep these limits in mind when you compare:
 
-- **matterjs-server does more.** It has a dashboard, firmware updates, and
-  device attestation, among others. Part of the difference is the price of
-  those.
-- **The machine had no internet access to Matter's device registry (DCL).**
-  matterjs-server reads it, and may use a different amount of memory when it
-  can.
+- **matterjs-server does more.** It has a dashboard, camera support, and device
+  attestation, among others. Part of the difference is the price of those.
+- **The machine had no internet access to Matter's device registry (DCL).** Both
+  servers read it, and may use a different amount of memory when they can.
 - **The lights are simple.** Real devices, bridges above all, have more to
   remember, and more devices use more memory in both servers.
 - **It is a short run.** It says nothing about growth over weeks.

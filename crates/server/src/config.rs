@@ -179,7 +179,7 @@ impl Config {
         if self.production_mode { ignored.push("--production-mode"); }
         if self.disable_dcl_seed { ignored.push("--disable-dcl-seed"); }
         for flag in ignored {
-            tracing::warn!("{flag} is not supported by matter-rs-server v1 and is ignored");
+            tracing::warn!("{flag} is not supported by matter-rs-server and is ignored");
         }
         for (flag, value) in [
             ("--certificates-dir", &self.certificates_dir),

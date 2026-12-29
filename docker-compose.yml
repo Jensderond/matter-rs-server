@@ -18,6 +18,11 @@ services:
     #   PRIMARY_INTERFACE: eth0
     #   # Only let programs on this machine connect.
     #   LISTEN_ADDRESS: 127.0.0.1
+    #   # Pair new devices over the Bluetooth of Home Assistant.
+    #   BLE_PROXY: "true"
+    #   # Give your devices the time.
+    #   ENABLE_TIME_SYNC: "true"
+    #   TZ: Europe/Amsterdam
     #   LOG_LEVEL: debug
 
 volumes:

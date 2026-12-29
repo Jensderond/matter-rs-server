@@ -1695,7 +1695,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "matter-rs-controller"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1718,11 +1718,11 @@ dependencies = [
 
 [[package]]
 name = "matter-rs-gen"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "matter-rs-migrate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "flate2",
@@ -1738,7 +1738,7 @@ dependencies = [
 
 [[package]]
 name = "matter-rs-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1763,7 +1763,7 @@ dependencies = [
 
 [[package]]
 name = "matter-rs-stack"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-executor",
  "async-io",
@@ -1791,7 +1791,7 @@ dependencies = [
 
 [[package]]
 name = "matter-rs-wire"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
