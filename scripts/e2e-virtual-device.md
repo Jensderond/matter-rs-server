@@ -19,6 +19,16 @@ is a convenience, not the gate.
 - A fresh `--storage-path` per attempt. A half-commissioned fabric from a failed
   attempt will confuse the next one.
 
+- **No IPv6?** Some containers and cloud sandboxes have a kernel without it. The
+  server then uses IPv4 alone, but matter.js stops at `bind EAFNOSUPPORT
+  :::5353`. Preload a stand-in for its IPv6 sockets, for the runbook and the
+  automated test alike:
+
+  ```bash
+  export NODE_OPTIONS="--require $PWD/scripts/matterjs-without-ipv6.cjs"
+  MRS_E2E=1 MRS_E2E_INTERFACE=eth0 cargo test -p matter-rs-server --test e2e_virtual -- --ignored
+  ```
+
 ## 1. Start the virtual device (separate terminal, leave running)
 
 ```bash
@@ -235,3 +245,7 @@ MRS_E2E=1 cargo test -p matter-rs-server --test e2e_virtual -- --ignored --nocap
 
 Skips cleanly (early return, no failure) without `MRS_E2E=1`, which is how
 `cargo test --workspace` stays hermetic.
+
+The same command also runs a second device, `scripts/matterjs-vendor-device.cjs`: a
+plug with vendor clusters, for the names of those, the poller and test nodes. That
+test takes two to three minutes, most of it waiting for the poller.

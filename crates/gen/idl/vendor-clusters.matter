@@ -1,0 +1,748 @@
+// Vendor-specific clusters and vendor attributes of standard clusters, in the syntax
+// of the CSA IDL next to this file plus three things of our own: hexadecimal codes,
+// `extend cluster` (adds to a cluster of the CSA IDL), and list lengths, which are
+// checked before a command is sent: `x[4]` has exactly 4 entries, `x[0..16]` at most 16.
+//
+// Adapted from packages/custom-clusters of https://github.com/matter-js/matterjs-server,
+// commit ec1a9193172e27100449f2e1e029f55c1260f5af (1.6.3-alpha, 2026-12-28).
+// Copyright 2025-2026 Open Home Foundation, SPDX-License-Identifier: Apache-2.0.
+//
+// Only what is needed to name and encode values was kept: enums and bitmaps appear as
+// their base type, and value ranges are left out. The original documents the meaning of
+// every attribute and command; look there first when adding to this file. UnitTesting is
+// left out because the CSA IDL has it.
+
+// WAGO Home Blind Control.
+extend cluster WindowCovering = 0x0102 {
+  attribute int32u wagoTravelTimeUp = 0x15340001;
+  attribute int32u wagoTravelTimeDown = 0x15340002;
+  attribute int32u wagoSlatRotationTime = 0x15340003;
+  attribute boolean wagoManualMode = 0x15340004;
+  attribute int8u wagoBlindType = 0x15340005;
+}
+
+// Apple Home's Adaptive Temperature.
+extend cluster Thermostat = 0x0201 {
+  struct ApplePresetParticipationStruct {
+    octet_string presetHandle = 0;
+    int8u systemMode = 1;
+    boolean enabled = 2;
+  }
+
+  struct AppleAdaptiveTemperatureStateStruct {
+    boolean field0 = 0;
+    optional nullable int8u field1 = 1;
+  }
+
+  attribute boolean appleAdaptiveTemperatureEnabled = 0x13490002;
+  readonly attribute nullable octet_string appleScheduledPresetHandle = 0x13490009;
+  readonly attribute nullable octet_string appleNextScheduledPresetHandle = 0x1349000A;
+  readonly attribute nullable epoch_s appleScheduledPresetHoldExpiry = 0x1349000B;
+  readonly attribute nullable int8u appleManualHoldState = 0x1349000C;
+  readonly attribute nullable int8u appleAdaptiveTemperatureVersion = 0x1349000D;
+  attribute boolean appleAutoResumeToSchedule = 0x1349000E;
+  readonly attribute nullable int8u appleLastPresetChangeReason = 0x1349000F;
+  attribute ApplePresetParticipationStruct applePresetParticipationList[] = 0x13490010;
+  attribute AppleAdaptiveTemperatureStateStruct appleAdaptiveTemperatureState = 0x13490011;
+  attribute boolean appleAllowSystemModeChange = 0x13490012;
+  attribute boolean appleArrivalPredictionDisabled = 0x13490013;
+}
+
+// Zigbee-style electrical measurement, from before Matter had a cluster for it.
+cluster DraftElectricalMeasurementCluster = 0x0B04 {
+  readonly attribute int32u rmsVoltage = 0x0505;
+  readonly attribute int32u rmsCurrent = 0x0508;
+  readonly attribute int32s activePower = 0x050B;
+  readonly attribute int32u acVoltageMultiplier = 0x0600;
+  readonly attribute int32u acVoltageDivisor = 0x0601;
+  readonly attribute int32u acCurrentMultiplier = 0x0602;
+  readonly attribute int32u acCurrentDivisor = 0x0603;
+  readonly attribute int32u acPowerMultiplier = 0x0604;
+  readonly attribute int32u acPowerDivisor = 0x0605;
+}
+
+// ---- Aqara ----
+cluster AqaraAmbientSensingConfigurationCluster = 0x115FFC0A {
+  struct AqaraZoneInfoStruct {
+    int8u zoneId = 0;
+    enum8 zoneType = 1;
+    octet_string zoneBitmask = 2;
+    boolean zoneProximityDetectionEnable = 3;
+  }
+
+  request struct SubscribeAutoEdgeRecognitionDataRequest {
+    int16u timeout = 0;
+  }
+
+  request struct AppendZoneRequest {
+    AqaraZoneInfoStruct zone = 0;
+  }
+
+  response struct AppendZoneResponse = 0x05 {
+    enum8 errorCode = 0;
+  }
+
+  request struct UpdateZoneRequest {
+    AqaraZoneInfoStruct zone = 0;
+  }
+
+  response struct UpdateZoneResponse = 0x07 {
+    enum8 errorCode = 0;
+  }
+
+  request struct RemoveZoneRequest {
+    int8u zoneId = 0;
+  }
+
+  response struct RemoveZoneResponse = 0x09 {
+    enum8 errorCode = 0;
+  }
+
+  request struct SetZonesRequest {
+    AqaraZoneInfoStruct zones[0..20] = 0;
+  }
+
+  response struct SetZonesResponse = 0x0B {
+    enum8 errorCode = 0;
+  }
+
+  request struct SubscribeDetectionRangeTargetPositionRequest {
+    int16u timeout = 0;
+  }
+
+  info event AutoInterferenceSourceRecognition = 0x00 {
+    nullable octet_string autoInterferenceSourceData = 0;
+  }
+
+  info event AutoEdgeRecognition = 0x01 {
+    octet_string autoEdgeRecognitionData = 0;
+  }
+
+  info event AiEntryExitRegion = 0x02 {
+    nullable octet_string aiEntryExitRegionData = 0;
+  }
+
+  info event AiSpaceBackgroundLearningComplete = 0x03 {
+    enum8 errorCode = 0;
+  }
+
+  info event DetectionRangeTargetPosition = 0x04 {
+    nullable int16u targetDistance = 0;
+  }
+
+  attribute enum8 installModeSelection = 0x0000;
+  readonly attribute enum8 supportedInstallModes[] = 0x0001;
+  attribute enum8 sideInstallSelection = 0x0002;
+  readonly attribute enum8 supportedSideInstallModes[] = 0x0003;
+  attribute int16u installHeightSetting = 0x0004;
+  readonly attribute int16u minInstallHeight = 0x0005;
+  readonly attribute int16u maxInstallHeight = 0x0006;
+  readonly attribute enum8 installStatus = 0x0007;
+  readonly attribute int8u installAngle = 0x0008;
+  readonly attribute AqaraZoneInfoStruct zones[] = 0x0010;
+  readonly attribute int8u maxDetectionZones = 0x0011;
+  attribute nullable octet_string entryExitRegionBitmask = 0x0012;
+  attribute nullable octet_string interferenceRegionBitmask = 0x0013;
+  attribute nullable octet_string edgeRegionBitmask = 0x0014;
+  readonly attribute int16u interferenceSourceRecognitionReportingTimeout = 0x0015;
+  readonly attribute int16u aiSpaceBackgroundLearningReportingTimeout = 0x0016;
+  attribute boolean enablePostureRecognition = 0x0021;
+  attribute boolean enableLargeMotionRecognition = 0x0022;
+  attribute boolean enableHumanCountDetection = 0x0023;
+  attribute boolean enableVisitorCountDetection = 0x0024;
+  attribute boolean enableWalkingDistanceDetection = 0x0025;
+  attribute boolean enableTrafficFlowDetection = 0x0026;
+  attribute boolean enableActivityDetection = 0x0027;
+  attribute boolean enableAverageOccupancyDurationDetection = 0x0028;
+  attribute boolean enableAiHighPrecisionRecognition = 0x0029;
+  attribute boolean enableAiAdaptiveSensitivity = 0x002A;
+  attribute boolean enableAiEntryExitRegionRecognition = 0x002B;
+  attribute boolean enableAiInterferenceSourceRecognition = 0x002C;
+  attribute enum8 coordinateReverseSetting = 0x002D;
+  attribute enum8 detectionDirectionSetting = 0x002E;
+  attribute enum8 proximityDistanceLevelSetting = 0x002F;
+  attribute boolean enableFallDetection = 0x0030;
+  attribute nullable octet_string fallMaskBitmask = 0x0031;
+  attribute enum8 fallDetectionSensitivity = 0x0032;
+  attribute int16u bedHeightSetting = 0x0033;
+  readonly attribute int16u minBedHeight = 0x0034;
+  readonly attribute int16u maxBedHeight = 0x0035;
+  attribute int16u fallDelayTimeSetting = 0x0036;
+  readonly attribute int16u minFallDelayTime = 0x0037;
+  readonly attribute int16u maxFallDelayTime = 0x0038;
+  attribute nullable octet_string detectionRangeBitmask = 0x0040;
+  readonly attribute int16u minDetectionRange = 0x0041;
+  readonly attribute int16u maxDetectionRange = 0x0042;
+  readonly attribute int16u detectionRangeStep = 0x0043;
+  attribute enum8 sensingMode = 0x0050;
+  readonly attribute enum8 supportedSensingModes[] = 0x0051;
+  attribute int8u pirDetectionTimeSetting = 0x0052;
+  readonly attribute int8u minPirDetectionTime = 0x0053;
+  readonly attribute int8u maxPirDetectionTime = 0x0054;
+  command SubscribeAutoInterferenceSourceRecognitionData(): DefaultSuccess = 0x00;
+  command SubscribeAutoEdgeRecognitionData(SubscribeAutoEdgeRecognitionDataRequest): DefaultSuccess = 0x01;
+  command SubscribeAiEntryExitRegionData(): DefaultSuccess = 0x02;
+  command EnableAiSpaceBackgroundLearning(): DefaultSuccess = 0x03;
+  command AppendZone(AppendZoneRequest): AppendZoneResponse = 0x04;
+  command UpdateZone(UpdateZoneRequest): UpdateZoneResponse = 0x06;
+  command RemoveZone(RemoveZoneRequest): RemoveZoneResponse = 0x08;
+  command SetZones(SetZonesRequest): SetZonesResponse = 0x0A;
+  command SubscribeDetectionRangeTargetPosition(SubscribeDetectionRangeTargetPositionRequest): DefaultSuccess = 0x0C;
+}
+
+cluster AqaraAmbientSensingUnionCluster = 0x115FFC0B {
+  info event MotionState = 0x00 {
+    enum8 state = 0;
+  }
+
+  info event VisitCountDelta = 0x01 {
+    int16u countDelta = 0;
+    int32u observationDuration = 1;
+  }
+
+  info event OccupancyDurationDelta = 0x02 {
+    int16u durationDelta = 0;
+    int32u observationDuration = 1;
+  }
+
+  info event WalkingDistanceDelta = 0x03 {
+    int32u distanceDelta = 0;
+    int32u observationDuration = 1;
+  }
+
+  info event HumanEntryCountDelta = 0x04 {
+    int16u countDelta = 0;
+    int32u observationDuration = 1;
+  }
+
+  info event HumanExitCountDelta = 0x05 {
+    int16u countDelta = 0;
+    int32u observationDuration = 1;
+  }
+
+  readonly attribute int16u childEndpointList[] = 0x0000;
+  readonly attribute int8u zoneId = 0x0001;
+  readonly attribute nullable int16u currentHumanCount = 0x0002;
+}
+
+cluster AqaraOccupantLocationCluster = 0x115FFC0C {
+  struct AqaraTargetLocationInfoStruct {
+    int8u targetId = 0;
+    int16s targetXCoordinate = 1;
+    int16s targetYCoordinate = 2;
+    int16s dynPnts = 3;
+    int16s mmsPnts = 4;
+    int16u trackingState = 5;
+    enum8 targetType = 6;
+    enum8 targetPosture = 7;
+    optional int8u targetZoneId = 8;
+  }
+
+  request struct SubscribeLocationDataRequest {
+    int16u timeout = 0;
+  }
+
+  request struct RemoveDetectionTargetRequest {
+    int8u targetId = 0;
+  }
+
+  info event Location = 0x00 {
+    AqaraTargetLocationInfoStruct location[] = 0;
+  }
+
+  readonly attribute int8u maxDetectionTargets = 0x0000;
+  readonly attribute enum8 walkingState = 0x0001;
+  readonly attribute enum8 sittingState = 0x0002;
+  readonly attribute enum8 standingState = 0x0003;
+  readonly attribute enum8 lyingState = 0x0004;
+  readonly attribute enum8 largeMotionState = 0x0005;
+  readonly attribute enum8 fallState = 0x0006;
+  readonly attribute enum8 activityState = 0x0007;
+  command SubscribeLocationData(SubscribeLocationDataRequest): DefaultSuccess = 0x00;
+  command RemoveDetectionTarget(RemoveDetectionTargetRequest): DefaultSuccess = 0x01;
+}
+
+cluster AqaraLightingCluster = 0x115FFC0F {
+  struct AqaraBuiltInEffectStruct {
+    int8u effectId = 0;
+    enum16 builtInEffectLabelId = 1;
+  }
+
+  struct AqaraUserDefinedEffectStruct {
+    int8u effectId = 0;
+    char_string effectName = 1;
+  }
+
+  struct AqaraCieXyStruct {
+    int16u x = 0;
+    int16u y = 1;
+  }
+
+  struct AqaraInstallationConfigurationStruct {
+    optional nullable int8u eavesWhiteLightCount = 0;
+    optional nullable int8u eavesBlueLightCount = 1;
+    optional nullable int8u stringLightLengthSelection = 2;
+    optional nullable int8u lightStripTrimSegmentCount = 3;
+  }
+
+  struct AqaraLedLayoutPointStruct {
+    int8u x = 0;
+    int8u y = 1;
+  }
+
+  request struct StartEffectRequest {
+    int8u effectId = 0;
+  }
+
+  response struct StartEffectResponse = 0x01 {
+    enum8 status = 0;
+    int8u effectId = 1;
+  }
+
+  request struct GetEffectDataRequest {
+    int8u effectId = 0;
+  }
+
+  response struct GetEffectDataResponse = 0x03 {
+    enum8 status = 0;
+    int8u effectId = 1;
+    optional octet_string effectData = 2;
+  }
+
+  request struct AddUserDefinedEffectRequest {
+    char_string effectName = 0;
+    octet_string effectData = 1;
+  }
+
+  response struct AddUserDefinedEffectResponse = 0x05 {
+    enum8 status = 0;
+    optional int8u effectId = 1;
+  }
+
+  request struct UpdateUserDefinedEffectRequest {
+    int8u effectId = 0;
+    optional char_string effectName = 1;
+    optional octet_string effectData = 2;
+  }
+
+  response struct UpdateUserDefinedEffectResponse = 0x07 {
+    enum8 status = 0;
+    int8u effectId = 1;
+  }
+
+  request struct RemoveUserDefinedEffectRequest {
+    int8u effectId = 0;
+  }
+
+  response struct RemoveUserDefinedEffectResponse = 0x09 {
+    enum8 status = 0;
+    int8u effectId = 1;
+  }
+
+  request struct PreviewEffectRequest {
+    octet_string effectData = 0;
+  }
+
+  response struct PreviewEffectResponse = 0x0B {
+    enum8 status = 0;
+  }
+
+  response struct StopPreviewResponse = 0x0D {
+    enum8 status = 0;
+  }
+
+  request struct PreviewTransitionRequest {
+    int16u onTransitionTime = 0;
+    int16u offTransitionTime = 1;
+    single lightingCurvePower = 2;
+    int8u initialBrightness = 3;
+  }
+
+  response struct PreviewTransitionResponse = 0x0F {
+    enum8 status = 0;
+  }
+
+  request struct EnterConfigurationModeRequest {
+    int8u stage = 0;
+  }
+
+  response struct EnterConfigurationModeResponse = 0x11 {
+    enum8 status = 0;
+  }
+
+  request struct RemoveUserDefinedEffectsRequest {
+    int8u effectIds[0..32] = 0;
+  }
+
+  struct AqaraEffectStatusStruct {
+    enum8 status = 0;
+    int8u effectId = 1;
+  }
+
+  response struct RemoveUserDefinedEffectsResponse = 0x13 {
+    AqaraEffectStatusStruct results[0..32] = 0;
+  }
+
+  readonly attribute int16u xCode = 0x0000;
+  attribute int8u maxBrightness = 0x0001;
+  attribute int8u minBrightness = 0x0002;
+  attribute int8u initialBrightness = 0x0003;
+  attribute single lightingCurvePower = 0x0004;
+  readonly attribute AqaraBuiltInEffectStruct builtInEffects[] = 0x0005;
+  readonly attribute nullable int8u currentEffectId = 0x0006;
+  readonly attribute int8u maxUserDefinedEffects = 0x0007;
+  readonly attribute nullable AqaraUserDefinedEffectStruct userDefinedEffects[] = 0x0008;
+  readonly attribute int8u maxEffectNameLength = 0x0009;
+  readonly attribute enum8 effectOperationState = 0x000A;
+  readonly attribute enum8 supportedActionTypes[] = 0x000B;
+  readonly attribute enum8 supportedDynamicEffectIds[] = 0x000C;
+  readonly attribute enum8 supportedSegmentPatterns[] = 0x000D;
+  attribute nullable enum8 lightStripModel = 0x000E;
+  readonly attribute enum8 supportedLightStripModels[] = 0x000F;
+  readonly attribute enum8 lightType = 0x0010;
+  attribute octet_string ledGridEnableMask = 0x0011;
+  readonly attribute octet_string supportedLedGridMask = 0x0012;
+  attribute boolean enableMusicSync = 0x0013;
+  readonly attribute enum8 supportedMusicSyncEffects[] = 0x0014;
+  attribute enum8 musicSyncEffect = 0x0015;
+  attribute int8u musicSyncSensitivity = 0x0016;
+  attribute AqaraCieXyStruct musicSyncColorList[] = 0x0017;
+  readonly attribute int8u maxMusicSyncColors = 0x0018;
+  attribute AqaraInstallationConfigurationStruct installationConfiguration = 0x0019;
+  attribute int8u shortcutEffects[] = 0x001A;
+  readonly attribute int8u maxShortcutEffects = 0x001B;
+  readonly attribute int16u maxOnTransitionTime = 0x001C;
+  readonly attribute int16u maxOffTransitionTime = 0x001D;
+  attribute boolean wireReversed = 0x001E;
+  readonly attribute endpoint_no endpointList[] = 0x001F;
+  readonly attribute enum8 supportedNaturalEffectIds[] = 0x0020;
+  readonly attribute nullable AqaraLedLayoutPointStruct ledLayoutPositions[] = 0x0021;
+  attribute enum8 colorTemperatureMode = 0x0022;
+  command StartEffect(StartEffectRequest): StartEffectResponse = 0x00;
+  command GetEffectData(GetEffectDataRequest): GetEffectDataResponse = 0x02;
+  command AddUserDefinedEffect(AddUserDefinedEffectRequest): AddUserDefinedEffectResponse = 0x04;
+  command UpdateUserDefinedEffect(UpdateUserDefinedEffectRequest): UpdateUserDefinedEffectResponse = 0x06;
+  command RemoveUserDefinedEffect(RemoveUserDefinedEffectRequest): RemoveUserDefinedEffectResponse = 0x08;
+  command PreviewEffect(PreviewEffectRequest): PreviewEffectResponse = 0x0A;
+  command StopPreview(): StopPreviewResponse = 0x0C;
+  command PreviewTransition(PreviewTransitionRequest): PreviewTransitionResponse = 0x0E;
+  command EnterConfigurationMode(EnterConfigurationModeRequest): EnterConfigurationModeResponse = 0x10;
+  command RemoveUserDefinedEffects(RemoveUserDefinedEffectsRequest): RemoveUserDefinedEffectsResponse = 0x12;
+}
+
+// ---- IKEA ----
+cluster IkeaValveCalibrationCluster = 0x117CFC01 {
+  readonly attribute enum8 calibrationStatus = 0x0000;
+  readonly attribute enum8 lastCalibrationError = 0x0001;
+  command TriggerCalibration(): DefaultSuccess = 0x00;
+}
+
+// ---- Heiman ----
+cluster HeimanCluster = 0x120BFC01 {
+  request struct MutingSensorRequest {
+    int16u mutingTime = 0;
+  }
+
+  request struct SirenActivateRequest {
+    int8u sirenType = 0;
+    int8u volume = 1;
+    int16u duration = 2;
+  }
+
+  readonly attribute int8u tamperAlarm = 0x0010;
+  readonly attribute int8u preheatingState = 0x0011;
+  readonly attribute int8u noDisturbingState = 0x0012;
+  readonly attribute int8u sensorType = 0x0013;
+  attribute int8u sirenActive = 0x0014;
+  attribute int8u alarmMute = 0x0015;
+  attribute int8u lowPowerMode = 0x0016;
+  attribute int8u indicatorEnable = 0x1004;
+  command MutingSensor(MutingSensorRequest): DefaultSuccess = 0x00;
+  command SirenActivate(SirenActivateRequest): DefaultSuccess = 0x01;
+}
+
+cluster HeimanTemperatureHumidityCluster = 0x120BFE90 {
+  attribute int16s temperatureOffset = 0x0000;
+  attribute int16s humidityOffset = 0x0001;
+  readonly attribute nullable int16s dewPointTemperature = 0x0002;
+  attribute int16s dewPointHighThreshold = 0x0003;
+  attribute int16s dewPointLowThreshold = 0x0004;
+  readonly attribute nullable int16s temperatureHumidityIndex = 0x0005;
+  attribute int16s thiLowThreshold = 0x0006;
+  attribute int16s thiHighThreshold = 0x0007;
+  readonly attribute nullable int16s heatIndex = 0x0008;
+  attribute int16s heatIndexHighThreshold = 0x0009;
+  attribute int16s heatIndexLowThreshold = 0x000A;
+  attribute int16s temperatureHighThreshold = 0x000B;
+  attribute int16u humidityHighThreshold = 0x000C;
+  attribute int16s temperatureLowThreshold = 0x000D;
+  attribute int16u humidityLowThreshold = 0x000E;
+  readonly attribute nullable int16u vpd = 0x000F;
+  attribute int16u vpdHighThreshold = 0x0010;
+  attribute int16u vpdLowThreshold = 0x0011;
+}
+
+cluster HeimanSmokeCoCluster = 0x120BFE91 {
+  readonly attribute nullable octet_string smokeRawValue = 0x0000;
+  readonly attribute nullable enum8 smokeParticleType = 0x0001;
+}
+
+cluster HeimanVisualIndicatorCluster = 0x120BFE92 {
+  attribute boolean indicatorLightOnOffControl = 0x0000;
+  attribute int8u indicatorLightLevelControl = 0x0001;
+}
+
+cluster HeimanSoundCluster = 0x120BFE93 {
+  request struct StartSirenRequest {
+    bitmap8 sound = 0;
+    int32u duration = 1;
+  }
+
+  request struct MuteRequest {
+    boolean muted = 0;
+    int16u duration = 1;
+  }
+
+  attribute percent volumePercent = 0x0000;
+  attribute enum8 volumeLevel = 0x0001;
+  readonly attribute bitmap8 supportedSounds = 0x0002;
+  command StartSiren(StartSirenRequest): DefaultSuccess = 0x00;
+  command StopSiren(): DefaultSuccess = 0x01;
+  command Mute(MuteRequest): DefaultSuccess = 0x02;
+}
+
+cluster HeimanSystemSettingsCluster = 0x120BFEFF {
+  struct HeimanDoNotDisturbScheduleStruct {
+    int16u startMinute = 0;
+    int16u endMinute = 1;
+  }
+
+  request struct PermitChildDeviceJoinRequest {
+    int8u duration = 0;
+  }
+
+  attribute boolean doNotDisturbEnabled = 0x0000;
+  attribute HeimanDoNotDisturbScheduleStruct doNotDisturbSchedule = 0x0001;
+  attribute boolean diagnosticsEnable = 0x0002;
+  command PermitChildDeviceJoin(PermitChildDeviceJoinRequest): DefaultSuccess = 0x00;
+}
+
+// ---- Inovelli ----
+cluster InovelliCluster = 0x122FFC31 {
+  attribute int32u ledIndicatorIntensityOn = 0x122F0061;
+  attribute int32u ledIndicatorIntensityOff = 0x122F0062;
+  attribute boolean clearNotificationWithConfigDoubleTap = 0x122F0106;
+}
+
+// ---- Neo ----
+cluster NeoCluster = 0x125DFC11 {
+  readonly attribute int32u wattAccumulated = 0x125D0021;
+  readonly attribute int32u watt = 0x125D0023;
+  readonly attribute int32u current = 0x125D0022;
+  readonly attribute int32u voltage = 0x125D0024;
+}
+
+// ---- Eve ----
+// The first plugs do not report watt, wattAccumulated, voltage and current: see
+// crates/controller/src/custom_cluster_poller.rs.
+cluster EveCluster = 0x130AFC01 {
+  readonly attribute octet_string getConfig = 0x130A0000;
+  attribute octet_string setConfig = 0x130A0001;
+  readonly attribute octet_string loggingMetadata = 0x130A0002;
+  readonly attribute octet_string loggingData = 0x130A0003;
+  readonly attribute int32u timesOpened = 0x130A0006;
+  readonly attribute int32u lastEventTime = 0x130A0007;
+  readonly attribute single watt = 0x130A000A;
+  readonly attribute single wattAccumulated = 0x130A000B;
+  readonly attribute int8u statusFault = 0x130A000C;
+  readonly attribute int32u wattAccumulatedControlPoint = 0x130A000E;
+  readonly attribute single voltage = 0x130A0008;
+  readonly attribute single current = 0x130A0009;
+  readonly attribute boolean obstructionDetected = 0x130A0010;
+  attribute boolean childLock = 0x130A0011;
+  readonly attribute int16u rloc16 = 0x130A0012;
+  readonly attribute single altitude = 0x130A0013;
+  readonly attribute single pressure = 0x130A0014;
+  readonly attribute int32u weatherTrend = 0x130A0015;
+  readonly attribute boolean windowOpenMode = 0x130A0017;
+  readonly attribute int32u valvePosition = 0x130A0018;
+  readonly attribute int32u motionSensitivity = 0x130A000D;
+}
+
+// ---- ThirdReality ----
+cluster ThirdRealityMeteringCluster = 0x130DFC02 {
+  readonly attribute int32u currentSummationDelivered = 0x0000;
+  readonly attribute int32s instantaneousDemand = 0x0400;
+  readonly attribute int32u multiplier = 0x0301;
+  readonly attribute int32u divisor = 0x0302;
+}
+
+// ---- Yeelight Cube Lite ----
+// Its firmware does not check what it is sent: a color list of another length than 4
+// overflows a buffer.
+cluster YeelightBasicCluster = 0x1312FC00 {
+  readonly attribute int32u yeelightId = 0x13120000;
+  readonly attribute int32u softwareVersion = 0x13120001;
+  readonly attribute char_string softwareVersionString = 0x13120002;
+}
+
+cluster YeelightBasicConfigCluster = 0x1312FC01 {
+  request struct SetMicMusicModeRequest {
+    boolean on = 0;
+    optional int64u effectId = 1;
+    optional int32u palette[0..16] = 2;
+  }
+
+  attribute boolean lanControl = 0x13120001;
+  readonly attribute boolean micMusicOnOff = 0x13120002;
+  readonly attribute int64u micMusicEffectId = 0x13120003;
+  command SetMicMusicMode(SetMicMusicModeRequest): DefaultSuccess = 0x13120000;
+}
+
+cluster YeelightCubeControlCluster = 0x1312FC02 {
+  request struct UpdateTopologyRequest {
+    // Each 0 to 3. A larger value is stored, and breaks every later read of cubeTopology.
+    int8u topology[] = 0;
+  }
+
+  readonly attribute enum8 cubeTopology[] = 0x13120000;
+  attribute enum8 rotationAngle = 0x13120001;
+  command UpdateTopology(UpdateTopologyRequest): DefaultSuccess = 0x13120002;
+}
+
+cluster YeelightEnhancedColorEffectConfigV2Cluster = 0x1312FC05 {
+  struct YeelightEffectConfig {
+    optional int16u start = 0;
+    optional int16u end = 1;
+    optional int8u onoff = 2;
+    int16u mode = 3;
+    optional int8u intensity = 4;
+    optional int8u speed = 5;
+    optional int32u color[4] = 6;
+    optional octet_string data = 7;
+    optional int8u mixer = 8;
+    optional int8u direction = 9;
+  }
+
+  struct YeelightEffectStruct {
+    int64u effectId = 0;
+    optional int64u customId = 1;
+    optional YeelightEffectConfig effectParams[] = 2;
+  }
+
+  request struct SetEffectRequest {
+    optional int8u apply = 0;
+    YeelightEffectStruct effect = 1;
+  }
+
+  request struct SetRateRequest {
+    int8u rate = 0;
+  }
+
+  request struct SetMixerRequest {
+    int8u mixer = 0;
+  }
+
+  request struct SetDataRequest {
+    octet_string data = 0;
+  }
+
+  request struct SetDirectionRequest {
+    int8u direction = 0;
+  }
+
+  request struct UpdatePersistEffectListRequest {
+    int8u index = 0;
+    YeelightEffectStruct effect = 1;
+  }
+
+  struct YeelightEffectSnapshot {
+    int64u effectId = 0;
+    int64u customId = 1;
+  }
+
+  response struct GetPersistEffectListResponse = 0x13120001 {
+    YeelightEffectSnapshot effectList[] = 0;
+  }
+
+  response struct GetCurrentEffectResponse = 0x13120003 {
+    YeelightEffectStruct effect = 0;
+  }
+
+  request struct SetPresetsEffectRequest {
+    optional int8u apply = 0;
+    int64u effectId = 1;
+    optional int8u onoff[] = 2;
+    optional int8u intensity = 3;
+    optional int8u rate = 4;
+    optional int32u color[4] = 5;
+    optional int8u direction = 6;
+  }
+
+  request struct SendGifDataFragmentRequest {
+    octet_string data = 0;
+  }
+
+  response struct SendGifDataFragmentResponse = 0x13120004 {
+    int8u status = 0;
+  }
+
+  readonly attribute int64u effectId = 0x13120000;
+  readonly attribute int64u customId = 0x13120001;
+  command SetEffect(SetEffectRequest): DefaultSuccess = 0x13120000;
+  command SetRate(SetRateRequest): DefaultSuccess = 0x13120002;
+  command SetMixer(SetMixerRequest): DefaultSuccess = 0x13120006;
+  command SetData(SetDataRequest): DefaultSuccess = 0x13120007;
+  command SetDirection(SetDirectionRequest): DefaultSuccess = 0x13120008;
+  command ResetEffect(): DefaultSuccess = 0x13120009;
+  command UpdatePersistEffectList(UpdatePersistEffectListRequest): DefaultSuccess = 0x1312000A;
+  command GetPersistEffectList(): GetPersistEffectListResponse = 0x1312000B;
+  command GetCurrentEffect(): GetCurrentEffectResponse = 0x1312000D;
+  command SetPresetsEffect(SetPresetsEffectRequest): DefaultSuccess = 0x1312000E;
+  command SendGifDataFragment(SendGifDataFragmentRequest): SendGifDataFragmentResponse = 0x1312000F;
+}
+
+cluster YeelightOverTheAirCluster = 0x1312FC11 {
+  readonly attribute enum8 yeeUpdateState = 0x13120000;
+  readonly attribute nullable int8u progress = 0x13120001;
+}
+
+// ---- TCL dehumidifiers ----
+cluster TclDehumidifierCluster = 0x1334FC03 {
+  attribute enum8 mode = 0x0000;
+  attribute int8u targetHumidity = 0x0001;
+  readonly attribute int8u currentHumidity = 0x0002;
+  readonly attribute boolean waterBucketFull = 0x0003;
+  readonly attribute boolean filterAlert = 0x0004;
+  readonly attribute char_string errorCodes = 0x0005;
+  readonly attribute char_string featureSet = 0x0006;
+}
+
+// ---- Zimi ----
+cluster ZimiSenoaCluster = 0x1522FC00 {
+  attribute boolean proxEnable = 0x0001;
+  attribute percent proxIdleBrightness = 0x0002;
+  attribute enum8 ledMode = 0x0010;
+  attribute percent minBrightness = 0x0012;
+  attribute percent maxBrightness = 0x0013;
+  attribute int8u onColor = 0x0020;
+  attribute int8u onSoftTone = 0x0021;
+  attribute int8u offColor = 0x0022;
+  attribute int8u offSoftTone = 0x0023;
+}
+
+cluster ZimiSwitchCluster = 0x1522FC01 {
+  attribute boolean powerLockEnable = 0x0010;
+  attribute boolean autoOffEnable = 0x0011;
+  attribute int32u autoOffTimeSecond = 0x0012;
+  attribute nullable int8u onColor = 0x0020;
+  attribute nullable int8u onSoftTone = 0x0021;
+  attribute nullable int8u offColor = 0x0022;
+  attribute nullable int8u offSoftTone = 0x0023;
+}
+
+// ---- WAGO ----
+cluster WagoCluster = 0x1534FC00 {
+  attribute boolean directlyConnected = 0x0000;
+  attribute int8u switchType = 0x0001;
+}

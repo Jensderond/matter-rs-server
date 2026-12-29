@@ -3,9 +3,15 @@
 pub mod commissioning;
 pub mod credentials;
 pub mod fabrics;
+pub mod icd;
 pub mod interaction;
 pub mod misc;
+pub mod onboarding;
+pub mod raw_interaction;
+pub mod atomic_write;
 pub mod nodes;
+pub mod ota;
+pub mod thread;
 
 use serde_json::{Map, Value};
 
@@ -52,6 +58,18 @@ pub fn opt_bool(args: &Map<String, Value>, key: &str) -> Option<bool> { args.get
 pub fn opt_str<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> { args.get(key).and_then(Value::as_str) }
 pub fn require_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, CommandError> {
     opt_str(args, key).ok_or_else(|| invalid(format!("missing or invalid required argument: {key}")))
+}
+
+/// [`stack_err`] for a command the client sent to the device itself: the error also
+/// carries the status the device answered with. Not for what this server does on its
+/// own behalf, such as opening a commissioning window, where the client has no
+/// command to match that status with.
+pub fn device_err(default_code: ServerErrorCode, e: crate::stack_api::StackError) -> CommandError {
+    let status = e.device_status;
+    let mut error = stack_err(default_code, e);
+    error.extra.status = status.map(|s| s.status);
+    error.extra.cluster_status = status.and_then(|s| s.cluster_status);
+    error
 }
 
 /// StackError -> wire error. `default_code` lets commissioning map to 1, interview to 2, etc.

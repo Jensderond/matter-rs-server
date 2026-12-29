@@ -1,0 +1,30 @@
+# matter-rs-server for Home Assistant: docker compose up -d
+# How it works, and moving from matterjs-server: docs/docker.md
+
+services:
+  matter-rs-server:
+    image: ghcr.io/jensderond/matter-rs-server:latest
+    container_name: matter-rs-server
+    restart: unless-stopped
+    # Required: devices are found with multicast and reached over link-local IPv6,
+    # and neither gets through Docker's own network.
+    network_mode: host
+    volumes:
+      # The keys of your Matter network. Back this up.
+      - matter-rs-data:/data
+    # environment:
+    #   # The network interface your devices are on. By default the one with the
+    #   # default route.
+    #   PRIMARY_INTERFACE: eth0
+    #   # Only let programs on this machine connect.
+    #   LISTEN_ADDRESS: 127.0.0.1
+    #   # Pair new devices over the Bluetooth of Home Assistant.
+    #   BLE_PROXY: "true"
+    #   # Give your devices the time.
+    #   ENABLE_TIME_SYNC: "true"
+    #   TZ: Europe/Amsterdam
+    #   LOG_LEVEL: debug
+
+volumes:
+  matter-rs-data:
+    name: matter-rs-data

@@ -1,7 +1,8 @@
 name: Release
 
 # Pushing a tag `v<version>` builds the binaries and leaves them on a draft
-# release. Publishing that draft is a manual step.
+# release. Publishing that draft is a manual step, which also publishes the
+# container image: see image.yml.
 on:
   push:
     tags: ["v*"]
@@ -80,6 +81,10 @@ jobs:
         run: .github/scripts/build-release.sh "$TARGET"
       - name: Package
         run: .github/scripts/package.sh "$VERSION" "$TARGET" dist
+      - name: Test the container image
+        run: |
+          .github/scripts/build-image.sh "$VERSION" dist --load -t matter-rs-server:test
+          .github/scripts/test-image.sh matter-rs-server:test
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}

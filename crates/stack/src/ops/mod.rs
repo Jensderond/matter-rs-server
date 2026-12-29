@@ -1,11 +1,15 @@
 //! IM operations, one module per family. Everything here runs on the stack
 //! thread and takes `&StackCtx` as its first argument.
 
+mod bluetooth;
 pub(crate) mod commission;
 mod commissioner;
 pub(crate) mod discovery;
 pub(crate) mod fabrics;
 pub(crate) mod interact;
+mod network;
+pub(crate) mod payload;
+pub(crate) mod raw;
 pub(crate) mod window;
 
 use rs_matter::transport::network::Address;
@@ -19,7 +23,7 @@ pub(crate) const ROOT_ENDPOINT: u16 = 0;
 pub(crate) const OP_CREDS: u32 = 62;
 
 /// `"ip:port"`, the shape both `CommissionOutcome::address` and
-/// `DiscoveredDevice::address` are documented to carry.
+/// `DiscoveredDevice::addresses` are documented to carry.
 ///
 /// Not `format!("{addr}")`: `Display for Address`
 /// (`rs-matter-ref/rs-matter/src/transport/network.rs:230`) prefixes the

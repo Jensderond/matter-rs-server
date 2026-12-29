@@ -3,10 +3,15 @@ use std::time::Duration;
 
 use clap::Parser;
 
+use matter_rs_controller::dcl::{self, Dcl, DclOptions};
+use matter_rs_controller::ota::{Ota, OtaOptions};
 use matter_rs_controller::stack_api::{Stack, StackEvent};
 use matter_rs_controller::storage::{normalize_fabric_label, Storage};
-use matter_rs_server::{config::Config, http, logging};
+use matter_rs_controller::time_sync;
+use matter_rs_server::{ble, config::Config, health_check, http, import, listen, logging};
+use matter_rs_stack::ble::{Bluetooth, ProxyRequest};
 use socket2::{Domain, Protocol, Socket, Type};
+use tokio::sync::mpsc;
 
 /// How long the Matter stack gets to establish (or load) the fabric identity
 /// before we give up. Generating a CA plus a NOC is fast; a slow or read-only
@@ -25,6 +30,31 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 enum StopReason {
     Signal,
     StackDied,
+}
+
+/// Where to look for new devices next to the IP network, and for `/ble` what is
+/// asked of it.
+fn bluetooth(config: &Config) -> (Bluetooth, Option<mpsc::UnboundedReceiver<ProxyRequest>>) {
+    let adapter = config.bluetooth_adapter.0;
+    if config.ble_proxy {
+        if adapter.is_some() {
+            tracing::warn!("--ble-proxy and --bluetooth-adapter are mutually exclusive. Using --ble-proxy.");
+        }
+        tracing::info!("BLE proxy mode enabled");
+        let (requests, rx) = mpsc::unbounded_channel();
+        return (Bluetooth::Proxy(requests), Some(rx));
+    }
+    match adapter {
+        Some(id) if cfg!(target_os = "linux") => {
+            tracing::info!("Bluetooth enabled (hci-id={id})");
+            (Bluetooth::Adapter(id), None)
+        }
+        Some(_) => {
+            tracing::warn!("--bluetooth-adapter only works on Linux and is ignored");
+            (Bluetooth::Off, None)
+        }
+        None => (Bluetooth::Off, None),
+    }
 }
 
 /// Report a startup failure the way an operator reads it — without a panic
@@ -58,8 +88,20 @@ fn bind_dual_stack(addr: &str) -> std::io::Result<tokio::net::TcpListener> {
     let sock_addr: std::net::SocketAddr = addr
         .parse()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{addr}: {e}")))?;
-    let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
-    socket.set_only_v6(false)?;
+    // A kernel without IPv6 (`ipv6.disable=1`, some containers) has no such socket;
+    // all interfaces are then all IPv4 ones.
+    let (socket, sock_addr) = match Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP)) {
+        Ok(socket) => {
+            socket.set_only_v6(false)?;
+            (socket, sock_addr)
+        }
+        Err(e) if sock_addr.ip().is_unspecified() => {
+            tracing::debug!("no IPv6 sockets ({e}), listening on IPv4");
+            let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+            (socket, (std::net::Ipv4Addr::UNSPECIFIED, sock_addr.port()).into())
+        }
+        Err(e) => return Err(e),
+    };
     socket.set_reuse_address(true)?;
     socket.bind(&sock_addr.into())?;
     // 128: the same backlog std's own `TcpListener::bind` asks for internally
@@ -74,6 +116,16 @@ fn bind_dual_stack(addr: &str) -> std::io::Result<tokio::net::TcpListener> {
 #[tokio::main]
 async fn main() {
     let config = Config::parse();
+    if config.health_check {
+        match health_check::run(&config) {
+            Ok(body) => println!("{body}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let log_control = Arc::new(logging::init(&config));
     config.warn_ignored();
 
@@ -90,6 +142,12 @@ async fn main() {
         if !storage_dir_existed {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&config.storage_path, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    if let Some(source) = &config.import_matterjs {
+        if let Err(e) = import::import_once(source, &config.storage_path) {
+            fatal(&e);
         }
     }
 
@@ -120,6 +178,22 @@ async fn main() {
         None => storage.load_config().fabric_label,
     };
 
+    // The ledgers' addresses can be replaced for tests, with the names matter.js uses.
+    let dcl_url = |var: &str, default: &str| std::env::var(var).ok().filter(|u| !u.is_empty())
+        .unwrap_or_else(|| default.to_string());
+    let dcl = Arc::new(Dcl::new(DclOptions {
+        main_url: dcl_url("MATTER_DCL_PRODUCTIONURL", dcl::MAIN_NET_URL),
+        test_url: config.enable_test_net_dcl.then(|| dcl_url("MATTER_DCL_TESTURL", dcl::TEST_NET_URL)),
+        offline: config.dcl_offline,
+    }));
+    let ota = (!config.disable_ota).then(|| Arc::new(Ota::new(dcl.clone(), OtaOptions {
+        store: config.storage_path.join("ota"),
+        staging: config.ota_provider_dir.as_ref().unwrap_or(&config.storage_path).join("ota-uploads"),
+        provider_dir: config.ota_provider_dir.clone(),
+        upload_max_in_flight: config.ota_upload_max_in_flight as usize,
+        upload_max_size: u64::from(config.ota_upload_max_size_mb) * 1024 * 1024,
+    })));
+    let (bluetooth, ble_requests) = bluetooth(&config);
     let (stack, mut stack_events, ready) = matter_rs_stack::spawn(matter_rs_stack::StackConfig {
         storage: storage.clone(),
         fabric_id: config.fabric_id,
@@ -128,6 +202,8 @@ async fn main() {
         primary_interface: config.primary_interface.clone(),
         // For test runs only, hence an environment variable and not a flag.
         mdns_hostname: std::env::var("MRS_MDNS_HOSTNAME").ok().filter(|h| !h.is_empty()),
+        ota: ota.as_ref().map(|ota| ota.offers.clone()),
+        bluetooth,
     });
 
     // Three distinct failure modes, all fatal, none of them "still starting":
@@ -160,8 +236,10 @@ async fn main() {
     // a shutdown with a non-zero exit.
     let (relay_tx, relay_rx) = tokio::sync::mpsc::unbounded_channel::<StackEvent>();
     let (died_tx, died_rx) = tokio::sync::oneshot::channel::<()>();
+    let (time_sync, time_sync_rx) = time_sync::channel(config.enable_time_sync);
     tokio::spawn(async move {
         while let Some(ev) = stack_events.recv().await {
+            time_sync.observe(&ev);
             // Only fails once the controller is gone, i.e. we are already
             // tearing down; there is nobody left to relay to either way.
             if relay_tx.send(ev).is_err() {
@@ -188,6 +266,20 @@ async fn main() {
         log_control,
         relay_rx,
     );
+    if let Some(rx) = time_sync_rx {
+        tokio::spawn(time_sync::run(controller.clone(), rx));
+    }
+    if !config.disable_thread_diagnostics {
+        let found = controller.enable_thread_diagnostics(config.thread_rest_probe_port);
+        matter_rs_stack::border_routers::spawn(found, config.primary_interface.clone());
+    }
+
+    controller.spawn_custom_cluster_poller(Duration::from_secs(config.custom_cluster_poll_interval));
+    controller.set_updates(dcl, ota.clone());
+    if let Some(ota) = ota {
+        // Not awaited: importing images takes a while and nothing depends on it.
+        tokio::task::spawn_blocking(move || ota.start_up());
+    }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let state = http::AppState {
@@ -195,17 +287,26 @@ async fn main() {
         shutdown: shutdown_rx,
         allowed_origins: config.allowed_origin.clone().into(),
     };
-    let router = http::build_router(state);
+    let mut router = http::build_router(state);
+    if let Some(requests) = ble_requests {
+        let allowed_origins = config.allowed_origin.clone().into();
+        router = router.merge(ble::router(requests, shutdown_tx.subscribe(), allowed_origins));
+    }
 
     // Bind each --listen-address (or all interfaces when none given).
-    let is_default_bind = config.listen_address.is_empty();
+    let listen_address = match listen::addresses(&config.listen_address) {
+        Ok(addresses) => addresses,
+        Err(e) => {
+            stack.shutdown().await;
+            fatal(&format!("cannot list the network interfaces for --listen-address: {e}"));
+        }
+    };
+    let is_default_bind = listen_address.is_empty();
     let addrs: Vec<String> = if is_default_bind {
         tracing::warn!("no --listen-address given; binding all interfaces");
         vec![format!("[::]:{}", config.port)]
     } else {
-        config.listen_address.iter().map(|a| {
-            if a.contains(':') { format!("[{}]:{}", a, config.port) } else { format!("{}:{}", a, config.port) }
-        }).collect()
+        listen_address.iter().map(|a| listen::socket_address(a, config.port)).collect()
     };
 
     let mut servers = tokio::task::JoinSet::new();
@@ -230,7 +331,8 @@ async fn main() {
             Ok(bound) => println!("listening on {bound}"),
             Err(e) => tracing::warn!("bound {addr} but could not read it back: {e}"),
         }
-        let router = router.clone();
+        // With the client's address, which a firmware upload is bound to.
+        let router = router.clone().into_make_service_with_connect_info::<std::net::SocketAddr>();
         let mut rx = shutdown_tx.subscribe();
         servers.spawn(async move {
             if let Err(e) = axum::serve(listener, router)
@@ -307,7 +409,8 @@ mod tests {
     async fn dual_stack_bind_accepts_an_ipv4_connection() {
         let listener = bind_dual_stack("[::]:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        assert!(addr.is_ipv6(), "expected an IPv6-family local_addr, got {addr}");
+        let has_ipv6 = Socket::new(Domain::IPV6, Type::STREAM, None).is_ok();
+        assert_eq!(addr.is_ipv6(), has_ipv6, "expected an IPv6-family local_addr, got {addr}");
 
         let accept = tokio::spawn(async move { listener.accept().await });
         tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(("127.0.0.1", addr.port())))

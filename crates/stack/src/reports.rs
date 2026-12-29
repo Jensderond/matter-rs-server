@@ -372,6 +372,7 @@ impl<C: Crypto> ReportDataHandler for ReportSink<C> {
         // Any report at all proves the device is alive, even one we then fail to
         // convert — the watchdog cares about traffic, not content.
         ctx.liveness.borrow_mut().insert(node_id, embassy_time::Instant::now());
+        ctx.icd.active(node_id);
 
         let who = format!("node {node_id}");
         // Borrow is dropped before the send; never held across an await.
@@ -421,7 +422,7 @@ pub(crate) fn walk_events(
     }
 }
 
-fn node_event(data: &EventData<'_>) -> NodeEventData {
+pub(crate) fn node_event(data: &EventData<'_>) -> NodeEventData {
     let (timestamp, timestamp_type) = convert_timestamp(&data.timestamp);
     let cluster_id = data.path.cluster.unwrap_or(0);
     let event_id = data.path.event.unwrap_or(0);

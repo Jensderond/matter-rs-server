@@ -255,6 +255,7 @@ pub fn write_json_named<W: TLVWrite>(w: &mut W, tag: &TLVTag, obj: &Map<String, 
         if omits_null(f, v)? {
             return Ok(None);
         }
+        check_items(f, v)?;
         let ctx = u8::try_from(f.code).map_err(|_| invalid())?;
         Ok(Some((ctx, Some(TypeHint { ty: f.ty, is_list: f.is_list, cluster: Some(cluster) }))))
     })
@@ -275,6 +276,15 @@ fn omits_null(f: &Field, v: &Value) -> Result<bool, Error> {
         return Ok(false);
     }
     if f.optional { Ok(true) } else { Err(invalid()) }
+}
+
+/// Refuses a list of a length the device cannot take. Only some vendor lists state
+/// one, where the firmware would read or write past its buffer.
+fn check_items(f: &Field, v: &Value) -> Result<(), Error> {
+    match (f.items, v.as_array()) {
+        (Some((min, max)), Some(items)) if !(min..=max).contains(&items.len()) => Err(invalid()),
+        _ => Ok(()),
+    }
 }
 
 /// The one place struct members get emitted: `resolve` maps a JSON key onto its
@@ -393,6 +403,7 @@ fn write_tag_based_struct<W: TLVWrite>(w: &mut W, tag: &TLVTag, obj: &Map<String
         if omits_null(f, v)? {
             return Ok(None);
         }
+        check_items(f, v)?;
         Ok(Some((ctx, Some(TypeHint { ty: f.ty, is_list: f.is_list, cluster: Some(cluster) }))))
     })
 }

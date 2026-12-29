@@ -3,7 +3,12 @@
 //! through [`StackHandle`], which implements
 //! [`matter_rs_controller::stack_api::Stack`] over an mpsc channel.
 
+mod advert;
+pub mod ble;
+pub mod border_routers;
 pub(crate) mod ctx;
+pub(crate) mod hosted;
+pub(crate) mod icd;
 pub mod identity;
 pub(crate) mod mdns;
 pub mod migration;
@@ -19,10 +24,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use matter_rs_controller::interactions::{
+    BatchRequest, CommandResult, OnboardingPayload, ReadReport, ReadRequest, WriteRequest, WriteStatus,
+};
 use matter_rs_controller::stack_api::{
-    AttributePathSpec, CommissionOutcome, CommissionRequest, DeviceFabric, DiscoveredDevice, Stack,
+    AttributePathSpec, BluetoothSupport, CommissionOutcome, CommissionRequest, DeviceFabric, DiscoveredDevice, Stack,
     StackError, StackErrorKind, StackEvent, WindowInfo,
 };
+use matter_rs_controller::ota::offers::Offers;
 use matter_rs_controller::storage::{ServerIdentity, Storage};
 
 use serde_json::Value;
@@ -49,6 +58,10 @@ pub struct StackConfig {
     /// The hostname to announce over mDNS instead of `matter-rs-server`. For test
     /// runs, so that they do not claim the production server's name on the LAN.
     pub mdns_hostname: Option<String>,
+    /// The firmware images on offer. `None` (`--disable-ota`) hosts no OTA provider.
+    pub ota: Option<Arc<Offers>>,
+    /// Where to look for new devices next to the IP network.
+    pub bluetooth: ble::Bluetooth,
 }
 
 /// What the caller needs before it starts serving: the identity Home Assistant
@@ -83,6 +96,7 @@ pub struct StackHandle {
     /// Shared so that `shutdown` can be called through any clone, and so that
     /// the second call finds `None` and returns instead of joining twice.
     thread: Arc<Mutex<Option<JoinHandle<()>>>>,
+    bluetooth: BluetoothSupport,
 }
 
 /// Spawn the dedicated rs-matter thread. Await `ready` before serving.
@@ -107,6 +121,7 @@ pub fn spawn(
     let (tx, rx) = mpsc::unbounded_channel();
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let (ready_tx, ready_rx) = oneshot::channel();
+    let bluetooth = config.bluetooth.support();
 
     let thread = std::thread::Builder::new()
         .name("matter-stack".to_string())
@@ -125,7 +140,7 @@ pub fn spawn(
     };
 
     (
-        StackHandle { tx, thread: Arc::new(Mutex::new(thread)) },
+        StackHandle { tx, thread: Arc::new(Mutex::new(thread)), bluetooth },
         events_rx,
         ready_rx,
     )
@@ -171,6 +186,8 @@ impl StackHandle {
 
 #[async_trait::async_trait]
 impl Stack for StackHandle {
+    fn bluetooth(&self) -> BluetoothSupport { self.bluetooth }
+
     async fn commission(&self, req: CommissionRequest) -> Result<CommissionOutcome, StackError> {
         self.request(|reply| StackRequest::Commission { req, reply }).await
     }
@@ -193,15 +210,33 @@ impl Stack for StackHandle {
         attribute: u32,
         value: Value,
     ) -> Result<u8, StackError> {
-        self.request(|reply| StackRequest::Write {
+        let req = WriteRequest {
             node_id,
-            endpoint,
+            endpoint: Some(endpoint),
             cluster,
             attribute,
             value,
-            reply,
-        })
-        .await
+            timed_ms: None,
+            data_version: None,
+        };
+        // With an endpoint named there is always a status.
+        Ok(self.write(req).await?.first().map_or(0, |w| w.status.status))
+    }
+
+    fn parse_onboarding_payload(&self, code: &str) -> Result<OnboardingPayload, StackError> {
+        ops::payload::parse(code)
+    }
+
+    async fn read(&self, req: ReadRequest) -> Result<ReadReport, StackError> {
+        self.request(|reply| StackRequest::ReadReport { req, reply }).await
+    }
+
+    async fn write(&self, req: WriteRequest) -> Result<Vec<WriteStatus>, StackError> {
+        self.request(|reply| StackRequest::Write { req, reply }).await
+    }
+
+    async fn invoke_batch(&self, req: BatchRequest) -> Result<Vec<CommandResult>, StackError> {
+        self.request(|reply| StackRequest::InvokeBatch { req, reply }).await
     }
 
     async fn invoke(
@@ -345,7 +380,7 @@ mod tests {
     fn dead_handle() -> StackHandle {
         let (tx, rx) = mpsc::unbounded_channel();
         drop(rx);
-        StackHandle { tx, thread: Arc::new(Mutex::new(None)) }
+        StackHandle { tx, thread: Arc::new(Mutex::new(None)), bluetooth: BluetoothSupport::None }
     }
 
     #[tokio::test]
@@ -397,6 +432,8 @@ mod tests {
             node_id: 1,
             target: PaseTarget::Code { code: "MT:0000".into() },
             fabric_label: "HomeAssistant".into(),
+            discovery_timeout: None,
+            bluetooth: None,
         };
         assert_eq!(
             handle.commission(commission).await.unwrap_err().message,
@@ -413,7 +450,7 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_reply_is_the_same_clean_error() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let handle = StackHandle { tx, thread: Arc::new(Mutex::new(None)) };
+        let handle = StackHandle { tx, thread: Arc::new(Mutex::new(None)), bluetooth: BluetoothSupport::None };
 
         let call = tokio::spawn({
             let handle = handle.clone();
@@ -446,7 +483,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn shutdown_returns_when_the_stack_never_acknowledges() {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let handle = StackHandle { tx, thread: Arc::new(Mutex::new(None)) };
+        let handle = StackHandle { tx, thread: Arc::new(Mutex::new(None)), bluetooth: BluetoothSupport::None };
         handle.shutdown().await;
     }
 

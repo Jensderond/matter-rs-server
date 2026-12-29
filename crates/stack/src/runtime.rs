@@ -19,27 +19,31 @@
 use core::future::pending;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::{BTreeMap, HashMap};
-use std::net::UdpSocket;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
 
 use embassy_futures::select::{select, select4};
 use embassy_time::Duration;
 
+use matter_rs_controller::interactions::{
+    BatchRequest, CommandResult, ReadReport, ReadRequest, WriteRequest, WriteStatus,
+};
 use matter_rs_controller::stack_api::{
     CommissionOutcome, CommissionRequest, DeviceFabric, DiscoveredDevice, StackError, StackEvent,
     WindowInfo,
 };
 use matter_rs_controller::stack_api::AttributePathSpec;
 
+use rs_matter::bdx::PROTO_ID_BDX;
 use rs_matter::crypto::{default_crypto, Crypto};
 use rs_matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
-use rs_matter::dm::{EmptyHandler, Node};
 use rs_matter::error::{Error, ErrorCode};
-use rs_matter::im::{InteractionModel, InteractionModelState};
+use rs_matter::im::{InteractionModel, InteractionModelState, PROTO_ID_INTERACTION_MODEL};
 use rs_matter::persist::DirKvBlobStore;
-use rs_matter::respond::Responder;
-use rs_matter::transport::network::NoNetwork;
+use rs_matter::respond::{ChainedExchangeHandler, Responder};
+use rs_matter::sc::SecureChannel;
+use rs_matter::transport::network::{Address, ChainedNetwork, NoNetwork};
 use rs_matter::transport::MatterBuffers;
 use rs_matter::utils::init::InitMaybeUninit;
 use rs_matter::Matter;
@@ -50,9 +54,11 @@ use socket2::{Domain, Protocol, Socket, Type};
 use static_cell::StaticCell;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::ble::Ble;
 use crate::ctx::StackCtx;
+use crate::icd::CheckInHandler;
 use crate::reports::{PendingReports, ReportSink};
-use crate::{identity, mdns, ops, supervisor, ReadyInfo, StackConfig};
+use crate::{hosted, icd, identity, mdns, ops, supervisor, ReadyInfo, StackConfig};
 
 /// The reply half of a request. A dropped sender means the caller gave up (its
 /// WS connection closed, say), which is normal and never an error here.
@@ -75,13 +81,17 @@ pub(crate) enum StackRequest {
         fabric_filtered: bool,
         reply: Reply<Vec<(String, Value)>>,
     },
+    ReadReport {
+        req: ReadRequest,
+        reply: Reply<ReadReport>,
+    },
     Write {
-        node_id: u64,
-        endpoint: u16,
-        cluster: u32,
-        attribute: u32,
-        value: Value,
-        reply: Reply<u8>,
+        req: WriteRequest,
+        reply: Reply<Vec<WriteStatus>>,
+    },
+    InvokeBatch {
+        req: BatchRequest,
+        reply: Reply<Vec<CommandResult>>,
     },
     Invoke {
         node_id: u64,
@@ -180,8 +190,11 @@ static STACK_CLAIMED: AtomicBool = AtomicBool::new(false);
 /// `try_uninit`/`try_init` rather than `uninit`/`init`: the latter panic, and a
 /// panic in the body of the stack thread would kill the stack with no diagnosis
 /// reaching the caller.
+///
+/// `port` is the one of our socket. It is announced over mDNS, and that is where a
+/// battery device sends its Check-Ins.
 #[allow(clippy::type_complexity)]
-fn claim_statics() -> Option<(
+fn claim_statics(port: u16) -> Option<(
     &'static Matter<'static>,
     &'static ImBuffers,
     &'static InteractionModelState,
@@ -202,8 +215,8 @@ fn claim_statics() -> Option<(
         &TEST_DEV_DET,
         TEST_DEV_COMM,
         &TEST_DEV_ATT,
-        // Local port 0: kernel-picked, matching the ephemeral socket below.
-        0,
+        // Announced over mDNS, where devices look up the OTA provider in `hosted`.
+        port,
     ));
     let buffers = IM_BUFFERS.try_uninit()?.init_with(ImBuffers::init());
     let im_state = IM_STATE.try_init(InteractionModelState::new())?;
@@ -218,11 +231,6 @@ pub(crate) fn run_stack(
     ready: oneshot::Sender<Result<ReadyInfo, String>>,
     rx: mpsc::UnboundedReceiver<StackRequest>,
 ) {
-    let Some((matter, buffers, im_state)) = claim_statics() else {
-        let _ = ready.send(Err(SECOND_STACK_MESSAGE.to_string()));
-        return;
-    };
-
     let socket = match create_dual_stack_socket() {
         Ok(s) => s,
         Err(e) => {
@@ -230,12 +238,23 @@ pub(crate) fn run_stack(
             return;
         }
     };
-    match socket.get_ref().local_addr() {
-        Ok(addr) => tracing::info!("Matter transport bound on {addr}"),
-        // Purely informational; a socket we just bound and cannot name is still
-        // a working socket.
-        Err(e) => tracing::debug!("could not read the local socket address: {e}"),
-    }
+    let port = match socket.get_ref().local_addr() {
+        Ok(addr) => {
+            tracing::info!("Matter transport bound on {addr}");
+            addr.port()
+        }
+        // A socket we just bound and cannot name is still a working socket, only not
+        // one that a device can find.
+        Err(e) => {
+            tracing::warn!("could not read the local socket address: {e}");
+            0
+        }
+    };
+
+    let Some((matter, buffers, im_state)) = claim_statics(port) else {
+        let _ = ready.send(Err(SECOND_STACK_MESSAGE.to_string()));
+        return;
+    };
 
     let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
 
@@ -269,6 +288,12 @@ pub(crate) fn run_stack(
         }
     };
 
+    if config.ota.is_some() {
+        if let Err(e) = hosted::grant_access(matter, fab_idx) {
+            tracing::warn!("devices cannot fetch firmware updates: Error::{e}");
+        }
+    }
+
     // The ready handshake, answered before the executor exists — so nothing
     // below, and in particular not the built-in mDNS runner (which may take a
     // while to bind, or fail outright), can delay or block it.
@@ -277,26 +302,58 @@ pub(crate) fn run_stack(
         fabric_index: fab_idx.get(),
     }));
 
-    let ctx = Rc::new(StackCtx::new(matter, crypto, fab_idx, identity, events));
+    let ctx = Rc::new(StackCtx::new(
+        matter,
+        crypto,
+        fab_idx,
+        identity,
+        events,
+        config.storage.icd().clone(),
+        Ble::new(config.bluetooth),
+    ));
 
-    // The controller's own data model: no clusters served (empty node), it only
-    // consumes reports. Construction mirrors
+    // Construction mirrors
     // `rs-matter-ref/rs-matter/tests/im/subscription_reboot.rs:286-298`.
     let im = InteractionModel::new_with_reports(
         matter,
         &ctx.crypto,
         buffers,
-        (Node::new(&[]), EmptyHandler),
+        hosted::data_model(matter, config.ota.clone()),
         matter.kv(kv.clone()),
         ReportSink(ctx.clone()),
         im_state,
     );
-    let responder = Responder::new_default(&im);
+    // `Responder::new_default`, plus the firmware downloads and somebody who takes the
+    // Check-Ins of battery devices.
+    let secure_channel = SecureChannel::new_with_handler(matter, &ctx.crypto, &im, CheckInHandler(ctx.clone()));
+    let download_buffers = hosted::DownloadBuffers::new();
+    let responder = Responder::new(
+        "Responder",
+        ChainedExchangeHandler::new(
+            PROTO_ID_INTERACTION_MODEL,
+            &im,
+            secure_channel,
+        )
+        .chain(PROTO_ID_BDX, hosted::downloads(&download_buffers, config.ota.clone())),
+        matter,
+        0,
+    );
 
     let ex = async_executor::LocalExecutor::new();
 
     let transport = async {
-        match matter.run(&ctx.crypto, &socket, &socket, NoNetwork).await {
+        let run = async {
+            match &ctx.ble {
+                None => matter.run(&ctx.crypto, &socket, &socket, NoNetwork).await,
+                Some(ble) => {
+                    let send = ChainedNetwork::new(Address::is_btp, ble, &socket);
+                    let recv = ChainedNetwork::new(Address::is_btp, ble, &socket);
+                    // Boxed so that it takes up no space without Bluetooth.
+                    Box::pin(matter.run(&ctx.crypto, send, recv, NoNetwork)).await
+                }
+            }
+        };
+        match run.await {
             Ok(()) => tracing::error!("the Matter transport exited; stopping the stack"),
             Err(e) => {
                 tracing::error!("the Matter transport exited: Error::{e}; stopping the stack")
@@ -319,6 +376,7 @@ pub(crate) fn run_stack(
         &ctx.crypto,
         config.primary_interface.as_deref(),
         config.mdns_hostname.as_deref().unwrap_or(mdns::DEFAULT_HOSTNAME),
+        &ctx.adverts,
     );
 
     // Also degraded-not-dead: losing the resumption cache means a full CASE
@@ -512,6 +570,7 @@ fn forget_node(
 ///
 /// Every arm ignores the send result: a caller that gave up is normal.
 async fn handle_request<C: Crypto>(ctx: Rc<StackCtx<C>>, req: StackRequest) {
+    let Some(req) = icd::hold(&ctx, req).await else { return };
     match req {
         StackRequest::Commission { req, reply } => {
             let _ = reply.send(ops::commission::commission(&ctx, req).await);
@@ -520,11 +579,14 @@ async fn handle_request<C: Crypto>(ctx: Rc<StackCtx<C>>, req: StackRequest) {
             let r = ops::interact::read_attributes(&ctx, node_id, &paths, fabric_filtered).await;
             let _ = reply.send(r);
         }
-        StackRequest::Write { node_id, endpoint, cluster, attribute, value, reply } => {
-            let r =
-                ops::interact::write_attribute(&ctx, node_id, endpoint, cluster, attribute, &value)
-                    .await;
-            let _ = reply.send(r);
+        StackRequest::ReadReport { req, reply } => {
+            let _ = reply.send(ops::raw::read(&ctx, &req).await);
+        }
+        StackRequest::Write { req, reply } => {
+            let _ = reply.send(ops::raw::write(&ctx, &req).await);
+        }
+        StackRequest::InvokeBatch { req, reply } => {
+            let _ = reply.send(ops::raw::invoke_batch(&ctx, &req).await);
         }
         StackRequest::Invoke {
             node_id,
@@ -594,25 +656,48 @@ async fn handle_request<C: Crypto>(ctx: Rc<StackCtx<C>>, req: StackRequest) {
 
 /// Dual-stack UDP socket on an ephemeral port.
 ///
-/// Ported verbatim from `spike/src/main.rs:420-435` (itself from rs-matter's
-/// `tests/commissioning.rs`): IPv6 socket with `only_v6` off, so one socket
-/// serves both families, on a kernel-picked port to match `Matter::init`'s
-/// `port = 0`.
+/// An IPv6 socket with `only_v6` off, so one socket serves both families, on a
+/// kernel-picked port, which `run_stack` passes on to `Matter::init`. A kernel without IPv6
+/// (`ipv6.disable=1`, some containers) gets an IPv4 socket: that still reaches
+/// Wi-Fi and Ethernet devices, which is better than not starting.
 fn create_dual_stack_socket() -> Result<async_io::Async<UdpSocket>, Error> {
-    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))
-        .map_err(|_| ErrorCode::NoNetworkInterface)?;
+    let (socket, ipv6) = udp_socket().map_err(|_| ErrorCode::NoNetworkInterface)?;
     socket
         .set_reuse_address(true)
         .map_err(|_| ErrorCode::NoNetworkInterface)?;
-    socket
-        .set_only_v6(false)
-        .map_err(|_| ErrorCode::NoNetworkInterface)?;
-    let bind_addr = std::net::SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, 0, 0, 0);
+    let bind_addr: SocketAddr = if ipv6 {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    } else {
+        tracing::warn!(
+            "this system has no IPv6: Thread devices cannot be reached, and neither can devices \
+             that announce no IPv4 address"
+        );
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    };
     socket
         .bind(&bind_addr.into())
         .map_err(|_| ErrorCode::NoNetworkInterface)?;
     let socket: UdpSocket = socket.into();
     async_io::Async::new_nonblocking(socket).map_err(|_| ErrorCode::NoNetworkInterface.into())
+}
+
+/// An unbound UDP socket, and whether it is an IPv6 one. That one serves IPv4 too;
+/// the IPv4 one is for a kernel that has no IPv6 at all.
+pub(crate) fn udp_socket() -> std::io::Result<(Socket, bool)> {
+    match Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) {
+        Ok(socket) => {
+            socket.set_only_v6(false)?;
+            Ok((socket, true))
+        }
+        Err(e) => match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
+            Ok(socket) => {
+                tracing::debug!("no IPv6 sockets ({e}), using IPv4");
+                Ok((socket, false))
+            }
+            // The first error is the one that says something.
+            Err(_) => Err(e),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -689,7 +774,8 @@ mod tests {
     fn the_dual_stack_socket_binds_an_ephemeral_dual_stack_port() {
         let socket = create_dual_stack_socket().expect("binding :: on port 0 must work");
         let addr = socket.get_ref().local_addr().expect("a bound socket has an address");
-        assert!(addr.is_ipv6(), "the socket must be the v6 one that also serves v4");
+        let (_, ipv6) = udp_socket().unwrap();
+        assert_eq!(addr.is_ipv6(), ipv6, "the socket must be the v6 one that also serves v4");
         assert_ne!(addr.port(), 0, "port 0 must have been resolved by the kernel");
     }
 }

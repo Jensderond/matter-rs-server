@@ -110,7 +110,14 @@ pub(crate) async fn open_window<C: Crypto>(
     let setup_manual_code = comm_data.compute_pairing_code().to_string();
     let setup_qr_code = build_qr(comm_data, vid, pid).map_err(map_err)?;
 
-    Ok(WindowInfo { setup_pin_code: passcode, setup_manual_code, setup_qr_code })
+    Ok(WindowInfo {
+        setup_pin_code: passcode,
+        setup_manual_code,
+        setup_qr_code,
+        discriminator,
+        vendor_id: vid,
+        product_id: pid,
+    })
 }
 
 /// A fresh `(passcode, discriminator, salt)` triple.

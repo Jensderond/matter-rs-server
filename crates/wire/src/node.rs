@@ -16,6 +16,8 @@ pub struct MatterNodeData {
     pub attribute_subscriptions: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matter_version: Option<String>,
+    /// The endpoint each endpoint but 0 is directly part of, where that is known.
+    pub endpoint_parents: std::collections::BTreeMap<u16, u16>,
 }
 
 /// node_event payload. `data` is name-based (camelCase) or Null.
@@ -53,7 +55,8 @@ pub struct CommissionableNodeData {
     pub device_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pairing_instruction: Option<String>,
-    pub pairing_hint: u32,
+    /// -1 when the device does not give one.
+    pub pairing_hint: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mrp_retry_interval_idle: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -116,6 +119,7 @@ mod tests {
             attributes,
             attribute_subscriptions: vec![],
             matter_version: None,
+            endpoint_parents: [(1, 0), (2, 1)].into(),
         };
         let v = serde_json::to_value(&n).unwrap();
         assert_eq!(v["node_id"], 4);
@@ -123,6 +127,7 @@ mod tests {
         assert_eq!(v["attributes"]["1/6/0"], true);
         assert_eq!(v["attribute_subscriptions"], json!([]));
         assert!(v.get("matter_version").is_none());
+        assert_eq!(v["endpoint_parents"], json!({"1": 0, "2": 1}));
     }
 
     #[test]

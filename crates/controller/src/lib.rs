@@ -1,12 +1,24 @@
 pub mod addr;
+pub mod border_routers;
 pub mod api;
 pub mod stub;
 pub mod storage;
 pub mod stack_api;
 pub mod registry;
+pub mod endpoints;
+pub mod endpoint_parents;
+pub mod interactions;
+pub mod icd;
 pub mod node_manager;
 pub mod real;
+pub mod thread;
+pub mod topology;
 pub mod commands;
+pub mod time_sync;
 pub mod vendors;
+pub mod custom_cluster_poller;
+pub mod test_nodes;
+pub mod dcl;
+pub mod ota;
 
 pub(crate) mod lock;

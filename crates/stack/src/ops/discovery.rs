@@ -10,7 +10,7 @@ use core::pin::pin;
 
 use embassy_futures::select::{select, Either};
 use embassy_time::{Duration, Instant, Timer};
-use matter_rs_controller::stack_api::{DiscoveredDevice, StackError, StackErrorKind};
+use matter_rs_controller::stack_api::{CommissionableTxt, DiscoveredDevice, StackError, StackErrorKind};
 use rs_matter::crypto::Crypto;
 use rs_matter::error::{Error, ErrorCode};
 use rs_matter::transport::network::mdns::{
@@ -90,8 +90,8 @@ pub(crate) async fn browse<C: Crypto>(
         )
         .await;
         for (addrs, instance) in found {
-            // Never empty, see `browse_until_found`. The wire has room for one.
-            sweep.push(&addr_to_string(&addrs[0]), instance);
+            // Never empty, see `browse_until_found`.
+            sweep.push(addrs.iter().map(addr_to_string).collect(), instance, ctx.adverts.get(instance));
         }
 
         if let Err(e) = result {
@@ -294,11 +294,12 @@ struct Sweep {
 }
 
 impl Sweep {
-    fn push(&mut self, address: &str, instance: u64) {
+    fn push(&mut self, addresses: Vec<String>, instance: u64, txt: Option<CommissionableTxt>) {
         // Upper-case hex, 16 digits: Node's `instance_name` shape.
         self.out.push(DiscoveredDevice {
             instance_name: format!("{instance:016X}"),
-            address: address.to_string(),
+            addresses,
+            txt,
         });
         self.exclude.push(instance);
     }
@@ -330,17 +331,17 @@ mod tests {
     fn each_result_is_excluded_from_the_next_query() {
         let mut s = Sweep::default();
         assert!(s.exclude().is_empty(), "the first query excludes nothing");
-        s.push("192.168.1.50:5540", 0x1122_3344_5566_7788);
+        s.push(vec!["192.168.1.50:5540".into()], 0x1122_3344_5566_7788, None);
         assert_eq!(s.exclude(), [0x1122_3344_5566_7788]);
-        s.push("192.168.1.51:5540", 1);
+        s.push(vec!["192.168.1.51:5540".into()], 1, None);
         assert_eq!(s.exclude(), [0x1122_3344_5566_7788, 1]);
     }
 
     #[test]
     fn instance_name_is_16_upper_hex_digits() {
         let mut s = Sweep::default();
-        s.push("192.168.1.50:5540", 0xabcd);
-        s.push("[fe80::1%2]:5540", u64::MAX);
+        s.push(vec!["192.168.1.50:5540".into()], 0xabcd, None);
+        s.push(vec!["[fe80::1%2]:5540".into()], u64::MAX, None);
         let names: Vec<String> = s.into_devices().into_iter().map(|d| d.instance_name).collect();
         assert_eq!(names, ["000000000000ABCD", "FFFFFFFFFFFFFFFF"]);
     }
@@ -350,7 +351,7 @@ mod tests {
         let mut s = Sweep::default();
         for i in 0..MAX_SWEEP {
             assert!(!s.is_full(), "room for device {i}");
-            s.push("192.168.1.50:5540", i as u64);
+            s.push(vec!["192.168.1.50:5540".into()], i as u64, None);
         }
         assert!(s.is_full());
         assert_eq!(s.len(), MAX_SWEEP);

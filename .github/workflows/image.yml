@@ -1,0 +1,46 @@
+name: Container image
+
+# Publishing a release puts its binaries in a container image on ghcr.io. Nothing
+# is compiled here: the image has the files of the release, and release.yml has
+# tested them in an image already.
+on:
+  release:
+    types: [published]
+  # For a run that failed. A pre-release does not become `latest`.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of a published release, such as v0.2.0
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: image
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.TAG }}
+      - name: Download the binaries of the release
+        run: |
+          gh release download "$TAG" --dir dist
+          cd dist && sha256sum --check --strict SHA256SUMS
+      - name: Log in to ghcr.io
+        run: docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+      - name: Build and push
+        run: .github/scripts/publish-image.sh "$TAG" dist

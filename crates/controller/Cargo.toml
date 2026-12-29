@@ -6,14 +6,30 @@ license.workspace = true
 
 [dependencies]
 matter-rs-wire = { path = "../wire" }
+matter-rs-gen = { path = "../gen" }
 serde.workspace = true
 serde_json.workspace = true
 chrono = "0.4"
+# Time sync sends the offsets of the host's time zone. The database is compiled in,
+# because a container image often has none.
+chrono-tz = { version = "0.10", default-features = false }
+iana-time-zone = "0.1"
 base64 = "0.22"
+rand = "0.10"
 tracing.workspace = true
-tokio = { version = "1", features = ["sync", "rt", "macros", "time", "process"] }
+tokio = { version = "1", features = ["sync", "rt", "macros", "time", "process", "fs", "io-util"] }
 async-trait.workspace = true
+# The DCL and firmware images are fetched over HTTPS, and border routers on the LAN
+# asked over HTTP. The root certificates are compiled in: a `scratch` container has none of its own.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+# The version rs-matter uses, so there is one copy in the binary.
+sha2 = "0.11"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["sync", "rt", "macros", "time", "test-util"] }
+tokio = { version = "1", features = ["sync", "rt", "macros", "time", "test-util", "net"] }
 tempfile = "3"
+# Plays the border router in the tests.
+axum = "0.8"

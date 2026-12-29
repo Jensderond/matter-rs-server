@@ -2,7 +2,7 @@
 //! Dispatch lives here; per-family handlers live in crate::commands::*.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use matter_rs_wire::envelope::{CommandMessage, EventMessage};
 use matter_rs_wire::error::ServerErrorCode;
@@ -12,11 +12,15 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::api::{CommandError, ConnId, Controller};
 use crate::commands;
+use crate::dcl::Dcl;
 use crate::lock::lock;
 use crate::node_manager::NodeManager;
+use crate::ota::Ota;
 use crate::registry::Registry;
-use crate::stack_api::{Stack, StackEvent};
+use crate::stack_api::{BluetoothSupport, Stack, StackEvent};
 use crate::storage::{ConfigData, ServerIdentity, Storage};
+use crate::test_nodes::{self, TestNodes};
+use crate::thread::NetworkServices;
 
 pub trait LogLevels: Send + Sync + 'static {
     fn get(&self) -> (String, Option<String>);
@@ -42,6 +46,10 @@ pub struct MatterController {
     pub(crate) label_locked: bool,
     pub(crate) label_owner: Mutex<Option<ConnId>>,
     pub(crate) log: Arc<dyn LogLevels>,
+    pub(crate) test_nodes: Arc<TestNodes>,
+    pub(crate) atomic_writes: commands::atomic_write::OpenWrites,
+    updates: OnceLock<(Arc<Dcl>, Option<Arc<Ota>>)>,
+    pub(crate) network: NetworkServices,
 }
 
 impl MatterController {
@@ -61,13 +69,21 @@ impl MatterController {
         let (events, _) = broadcast::channel(1024);
         let history = Arc::new(Mutex::new(VecDeque::new()));
 
+        tokio::spawn(commands::icd::register_lit_nodes(
+            stack.clone(), storage.clone(), identity.controller_node_id, storage.icd().primed_nodes()));
         NodeManager::spawn(registry.clone(), storage.clone(), events.clone(), history.clone(), stack_events);
 
+        let test_nodes = Arc::new(TestNodes::default());
+        let network = NetworkServices::new(
+            registry.clone(), test_nodes.clone(), stack.clone(), storage.clone(), events.clone());
         let ctrl = Arc::new(Self {
             stack, storage, registry, identity, fabric_index, sdk_version,
             config: Mutex::new(config), config_write: tokio::sync::Mutex::new(()),
             alloc_lock: tokio::sync::Mutex::new(()),
-            events, history, label_locked, label_owner: Mutex::new(None), log,
+            events, history, label_locked, label_owner: Mutex::new(None), log, network,
+            test_nodes,
+            atomic_writes: Default::default(),
+            updates: OnceLock::new(),
         });
 
         // Kick off supervisors for every already-commissioned node.
@@ -79,6 +95,20 @@ impl MatterController {
         });
 
         ctrl
+    }
+
+    /// Connects the controller to the ledger and, unless `--disable-ota`, enables
+    /// firmware updates. Until then it does without both.
+    pub fn set_updates(&self, dcl: Arc<Dcl>, ota: Option<Arc<Ota>>) {
+        let _ = self.updates.set((dcl, ota));
+    }
+    pub(crate) fn dcl(&self) -> Option<&Dcl> { self.updates.get().map(|(dcl, _)| &**dcl) }
+
+    /// Turns on everything `--disable-thread-diagnostics` leaves off. What is returned
+    /// is where the border routers that are found have to go.
+    pub fn enable_thread_diagnostics(&self, rest_port: u16) -> Arc<crate::border_routers::BorderRouters> {
+        self.network.enable_diagnostics(self.events.clone(), rest_port);
+        self.network.border_routers.clone()
     }
 
     pub(crate) fn config_snapshot(&self) -> ConfigData { lock(&self.config).clone() }
@@ -129,6 +159,7 @@ impl MatterController {
 
     pub(crate) fn build_server_info(&self) -> ServerInfoMessage {
         let cfg = self.config_snapshot();
+        let bluetooth = self.stack.bluetooth();
         let wifi = cfg.wifi_credentials.get("default").filter(|c| !c.password.is_empty());
         ServerInfoMessage {
             fabric_id: self.identity.fabric_id,
@@ -140,8 +171,8 @@ impl MatterController {
             wifi_credentials_set: wifi.is_some(),
             wifi_ssid: wifi.map(|c| c.ssid.clone()),
             thread_credentials_set: cfg.thread_datasets.contains_key("default"),
-            bluetooth_enabled: false,
-            ble_proxy_enabled: Some(false),
+            bluetooth_enabled: bluetooth != BluetoothSupport::None,
+            ble_proxy_enabled: Some(bluetooth == BluetoothSupport::Proxy),
             controller_node_id: Some(self.identity.controller_node_id),
         }
     }
@@ -157,10 +188,11 @@ impl MatterController {
 #[async_trait::async_trait]
 impl Controller for MatterController {
     fn server_info(&self) -> ServerInfoMessage { self.build_server_info() }
-    fn node_count(&self) -> usize { self.registry.len() }
+    fn node_count(&self) -> usize { self.registry.len() + self.test_nodes.len() }
 
     async fn handle_command(&self, conn: ConnId, cmd: &CommandMessage) -> Result<Value, CommandError> {
         let args = &cmd.args;
+        if let Some(result) = test_nodes::handle_command(self, cmd) { return result; }
         match cmd.command.as_str() {
             "server_info" => Ok(serde_json::to_value(self.build_server_info()).unwrap()),
             "start_listening" => commands::nodes::get_nodes(self, &Default::default()).await,
@@ -174,6 +206,10 @@ impl Controller for MatterController {
             "read_attribute" => commands::interaction::read_attribute(self, args).await,
             "write_attribute" => commands::interaction::write_attribute(self, args).await,
             "device_command" => commands::interaction::device_command(self, args).await,
+            "read" => commands::raw_interaction::read(self, args).await,
+            "batched_device_commands" => commands::raw_interaction::batched_device_commands(self, args).await,
+            "write_atomic_attribute" => commands::atomic_write::write_atomic_attribute(self, args).await,
+            "parse_onboarding_payload" => commands::onboarding::parse_onboarding_payload(self, args),
             "commission_with_code" => commands::commissioning::commission_with_code(self, args).await,
             "commission_on_network" => commands::commissioning::commission_on_network(self, args).await,
             "open_commissioning_window" => commands::commissioning::open_commissioning_window(self, args).await,
@@ -189,13 +225,20 @@ impl Controller for MatterController {
             "remove_matter_fabric" => commands::fabrics::remove_matter_fabric(self, args).await,
             "set_acl_entry" => commands::fabrics::set_acl_entry(self, args).await,
             "set_node_binding" => commands::fabrics::set_node_binding(self, args).await,
+            "import_test_node" => test_nodes::import(self, args),
             "get_vendor_names" => commands::misc::get_vendor_names(self, args).await,
             "get_loglevel" => commands::misc::get_loglevel(self, args).await,
             "set_loglevel" => commands::misc::set_loglevel(self, args).await,
-            "get_icd_state" | "register_icd" | "unregister_icd" => commands::misc::icd_state(self, args).await,
-            "resync_icd" => commands::misc::resync_icd(self, args).await,
-            "check_node_update" => commands::misc::check_node_update(self, args).await,
-            "update_node" => commands::misc::update_node(self, args).await,
+            "get_icd_state" => commands::icd::get_icd_state(self, args).await,
+            "register_icd" => commands::icd::register_icd(self, args).await,
+            "unregister_icd" => commands::icd::unregister_icd(self, args).await,
+            "resync_icd" => commands::icd::resync_icd(self, args).await,
+            "check_node_update" => commands::ota::check_node_update(self, args).await,
+            "update_node" => commands::ota::update_node(self, args).await,
+            "initiate_ota_upload" => commands::ota::initiate_ota_upload(self, conn).await,
+            "get_network_topology" => commands::thread::get_network_topology(self, args).await,
+            "get_thread_border_routers" => commands::thread::get_border_routers(self, args).await,
+            "get_thread_diagnostics" => commands::thread::get_diagnostics(self, args).await,
             // The catch-all stays last.
             other => Err(CommandError::new(
                 ServerErrorCode::InvalidCommand, format!("Unknown command: {other}"))),
@@ -205,7 +248,14 @@ impl Controller for MatterController {
     fn connection_closed(&self, conn: ConnId) {
         let mut owner = lock(&self.label_owner);
         if *owner == Some(conn) { *owner = None; }
+        if let Some(ota) = self.ota() { ota.uploads.connection_closed(conn); }
     }
+
+    fn connection_opened(&self, conn: ConnId, peer: Option<std::net::IpAddr>) {
+        if let Some((ota, peer)) = self.ota().zip(peer) { ota.uploads.connection_opened(conn, peer); }
+    }
+
+    fn ota(&self) -> Option<Arc<Ota>> { self.updates.get().and_then(|(_, ota)| ota.clone()) }
 
     fn subscribe_events(&self) -> broadcast::Receiver<EventMessage> { self.events.subscribe() }
 }
@@ -290,6 +340,18 @@ mod tests {
         assert_eq!(v["schema_version"], 13);
         assert_eq!(v["wifi_credentials_set"], false);
         assert_eq!(v["bluetooth_enabled"], false);
+        assert_eq!(v["ble_proxy_enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn server_info_reports_the_kind_of_bluetooth() {
+        use crate::stack_api::BluetoothSupport;
+        let r = rig();
+        for (support, enabled, proxy) in [(BluetoothSupport::Adapter, true, false), (BluetoothSupport::Proxy, true, true)] {
+            *r.stack.bluetooth.lock().unwrap() = support;
+            let v = call(&r, "server_info", json!({})).await.unwrap();
+            assert_eq!((&v["bluetooth_enabled"], &v["ble_proxy_enabled"]), (&json!(enabled), &json!(proxy)));
+        }
     }
 
     #[tokio::test]
