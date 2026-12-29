@@ -58,6 +58,9 @@ impl Controller for GatedController {
         if let Some(gate) = arg("gate") {
             let _ = self.gate(&gate).acquire().await.unwrap();
         }
+        if let Some(event) = arg("emit") {
+            self.events.send(EventMessage { event, data: Value::Null }).unwrap();
+        }
         if cmd.command == "panic" { panic!("deliberate, from ws_concurrency.rs"); }
         self.finished.lock().unwrap().push(tag.clone());
         Ok(json!(tag))
@@ -117,6 +120,25 @@ async fn a_slow_command_blocks_neither_commands_nor_events_nor_pings() {
 
     c.open("g");
     assert_eq!(next_json(&mut ws).await, json!({"message_id": "slow", "result": "slow"}));
+}
+
+/// matterjs-server sends what a command changed before it answers, whether the
+/// connection runs the command itself or in a task.
+#[tokio::test(flavor = "multi_thread")]
+async fn events_of_a_command_precede_its_reply() {
+    let c = GatedController::new();
+    let (mut ws, _s) = connect(c.clone()).await;
+    // Before listening there is no event at all.
+    send(&mut ws, "early", "import_test_node", json!({"emit": "node_added"})).await;
+    assert_eq!(next_json(&mut ws).await["message_id"], "early");
+    send(&mut ws, "l", "start_listening", json!({})).await;
+    assert_eq!(next_json(&mut ws).await["message_id"], "l");
+    for i in 0..50 {
+        let command = if i % 2 == 0 { "import_test_node" } else { "interview_node" };
+        send(&mut ws, &i.to_string(), command, json!({"node_id": 1, "emit": "changed"})).await;
+        assert_eq!(next_json(&mut ws).await["event"], "changed", "{command}");
+        assert_eq!(next_json(&mut ws).await["message_id"], i.to_string());
+    }
 }
 
 /// Two commands for one node must reach it in the order they were sent: an "on"

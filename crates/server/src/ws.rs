@@ -35,11 +35,11 @@ use axum::extract::{State, WebSocketUpgrade};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{FutureExt, SinkExt};
-use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
 
 use matter_rs_controller::api::{ConnId, Controller};
-use matter_rs_wire::envelope::{CommandMessage, ErrorResult, SuccessResult};
+use matter_rs_wire::envelope::{CommandMessage, ErrorResult, EventMessage, SuccessResult};
 use matter_rs_wire::error::ServerErrorCode;
 
 use crate::http::AppState;
@@ -129,6 +129,7 @@ async fn handle_connection(mut socket: WebSocket, state: AppState) {
                             events = state.controller.subscribe_events();
                         }
                         let (frame, ok) = execute(&*state.controller, conn, cmd).await;
+                        if listening && !forward_pending(&mut socket, &mut events).await { return; }
                         listening |= starts_listening && ok;
                         Some(frame)
                     }
@@ -142,6 +143,7 @@ async fn handle_connection(mut socket: WebSocket, state: AppState) {
             // `commands` keeps a sender, so this never yields `None`.
             Some(frame) = replies.recv() => {
                 commands.pending -= 1;
+                if listening && !forward_pending(&mut socket, &mut events).await { return; }
                 if socket.send(Message::Text(frame.into())).await.is_err() { return; }
             }
             ev = events.recv() => {
@@ -176,6 +178,24 @@ async fn handle_connection(mut socket: WebSocket, state: AppState) {
             }
         }
     }
+}
+
+/// Sends the events that are waiting, ahead of a reply: what a command changed reaches
+/// the client before the command's result, as with matterjs-server. False when the
+/// client is gone.
+async fn forward_pending(socket: &mut WebSocket, events: &mut broadcast::Receiver<EventMessage>) -> bool {
+    // No more than are waiting now, or a busy sender could hold up the reply.
+    for _ in 0..events.len() {
+        match events.try_recv() {
+            Ok(ev) => {
+                let frame = serde_json::to_string(&ev).unwrap();
+                if socket.send(Message::Text(frame.into())).await.is_err() { return false; }
+            }
+            Err(TryRecvError::Lagged(n)) => tracing::warn!("connection dropped {n} events (slow consumer)"),
+            Err(_) => break,
+        }
+    }
+    true
 }
 
 /// How a command runs relative to the others on its connection.
@@ -222,7 +242,7 @@ fn schedule(cmd: &CommandMessage) -> Schedule {
         "start_listening" | "server_info" | "get_nodes" | "get_node" | "diagnostics"
         | "set_wifi_credentials" | "set_thread_dataset" | "remove_wifi_credentials"
         | "remove_thread_dataset" | "get_all_credentials" | "get_fabric_label"
-        | "get_vendor_names" | "get_loglevel" | "set_loglevel" => Schedule::Inline,
+        | "get_vendor_names" | "get_loglevel" | "set_loglevel" | "import_test_node" => Schedule::Inline,
 
         "device_command" | "read_attribute" | "write_attribute" | "interview_node"
         | "remove_node" | "open_commissioning_window" | "get_matter_fabrics"

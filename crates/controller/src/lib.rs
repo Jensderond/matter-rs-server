@@ -10,5 +10,6 @@ pub mod real;
 pub mod commands;
 pub mod vendors;
 pub mod custom_cluster_poller;
+pub mod test_nodes;
 
 pub(crate) mod lock;
