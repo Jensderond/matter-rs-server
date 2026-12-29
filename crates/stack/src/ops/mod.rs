@@ -1,11 +1,13 @@
 //! IM operations, one module per family. Everything here runs on the stack
 //! thread and takes `&StackCtx` as its first argument.
 
+mod bluetooth;
 pub(crate) mod commission;
 mod commissioner;
 pub(crate) mod discovery;
 pub(crate) mod fabrics;
 pub(crate) mod interact;
+mod network;
 pub(crate) mod payload;
 pub(crate) mod raw;
 pub(crate) mod window;

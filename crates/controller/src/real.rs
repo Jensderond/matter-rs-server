@@ -17,7 +17,7 @@ use crate::lock::lock;
 use crate::node_manager::NodeManager;
 use crate::ota::Ota;
 use crate::registry::Registry;
-use crate::stack_api::{Stack, StackEvent};
+use crate::stack_api::{BluetoothSupport, Stack, StackEvent};
 use crate::storage::{ConfigData, ServerIdentity, Storage};
 use crate::test_nodes::{self, TestNodes};
 use crate::thread::NetworkServices;
@@ -159,6 +159,7 @@ impl MatterController {
 
     pub(crate) fn build_server_info(&self) -> ServerInfoMessage {
         let cfg = self.config_snapshot();
+        let bluetooth = self.stack.bluetooth();
         let wifi = cfg.wifi_credentials.get("default").filter(|c| !c.password.is_empty());
         ServerInfoMessage {
             fabric_id: self.identity.fabric_id,
@@ -170,8 +171,8 @@ impl MatterController {
             wifi_credentials_set: wifi.is_some(),
             wifi_ssid: wifi.map(|c| c.ssid.clone()),
             thread_credentials_set: cfg.thread_datasets.contains_key("default"),
-            bluetooth_enabled: false,
-            ble_proxy_enabled: Some(false),
+            bluetooth_enabled: bluetooth != BluetoothSupport::None,
+            ble_proxy_enabled: Some(bluetooth == BluetoothSupport::Proxy),
             controller_node_id: Some(self.identity.controller_node_id),
         }
     }
@@ -339,6 +340,18 @@ mod tests {
         assert_eq!(v["schema_version"], 13);
         assert_eq!(v["wifi_credentials_set"], false);
         assert_eq!(v["bluetooth_enabled"], false);
+        assert_eq!(v["ble_proxy_enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn server_info_reports_the_kind_of_bluetooth() {
+        use crate::stack_api::BluetoothSupport;
+        let r = rig();
+        for (support, enabled, proxy) in [(BluetoothSupport::Adapter, true, false), (BluetoothSupport::Proxy, true, true)] {
+            *r.stack.bluetooth.lock().unwrap() = support;
+            let v = call(&r, "server_info", json!({})).await.unwrap();
+            assert_eq!((&v["bluetooth_enabled"], &v["ble_proxy_enabled"]), (&json!(enabled), &json!(proxy)));
+        }
     }
 
     #[tokio::test]

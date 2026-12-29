@@ -32,7 +32,7 @@ use crate::ops::ROOT_ENDPOINT;
 
 /// `ExpiryLengthSeconds` for `ArmFailSafe`: rs-matter's `CommissionOptions`
 /// default.
-const FAIL_SAFE_SECS: u16 = 60;
+pub(super) const FAIL_SAFE_SECS: u16 = 60;
 
 /// `NOCSRElements`' `csr` and `CSRNonce` fields.
 const NOCSR_TAG_CSR: u8 = 1;
@@ -59,7 +59,7 @@ impl PaseSession {
         Ok(Self { matter: ctx.matter, id })
     }
 
-    fn exchange<C: Crypto>(&self, ctx: &StackCtx<C>) -> Result<Exchange<'static>, Error> {
+    pub(super) fn exchange<C: Crypto>(&self, ctx: &StackCtx<C>) -> Result<Exchange<'static>, Error> {
         Exchange::initiate_for_session(self.matter.transport(), &ctx.crypto, self.id)
     }
 }
@@ -171,7 +171,7 @@ pub(super) async fn complete_via_case<C: Crypto>(
 }
 
 /// `GeneralCommissioning::ArmFailSafe`; an expiry of 0 disarms it.
-async fn arm_fail_safe<C: Crypto>(
+pub(super) async fn arm_fail_safe<C: Crypto>(
     ctx: &StackCtx<C>,
     pase: &PaseSession,
     expiry_secs: u16,
@@ -226,7 +226,7 @@ async fn request_noc<'g, C: Crypto>(
     Ok(noc)
 }
 
-fn commissioning_ok(code: CommissioningErrorEnum) -> Result<(), Error> {
+pub(super) fn commissioning_ok(code: CommissioningErrorEnum) -> Result<(), Error> {
     if code == CommissioningErrorEnum::OK {
         Ok(())
     } else {

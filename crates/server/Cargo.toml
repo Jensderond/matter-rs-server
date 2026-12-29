@@ -24,6 +24,7 @@ clap = { version = "4", features = ["derive", "env"] }
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+base64 = "0.22"
 futures-util = "0.3"
 # `--listen-address <interface>`; the stack crate uses it for `--primary-interface`.
 if-addrs = "0.15"

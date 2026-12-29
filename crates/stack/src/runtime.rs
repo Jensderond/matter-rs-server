@@ -43,7 +43,7 @@ use rs_matter::im::{InteractionModel, InteractionModelState, PROTO_ID_INTERACTIO
 use rs_matter::persist::DirKvBlobStore;
 use rs_matter::respond::{ChainedExchangeHandler, Responder};
 use rs_matter::sc::SecureChannel;
-use rs_matter::transport::network::NoNetwork;
+use rs_matter::transport::network::{Address, ChainedNetwork, NoNetwork};
 use rs_matter::transport::MatterBuffers;
 use rs_matter::utils::init::InitMaybeUninit;
 use rs_matter::Matter;
@@ -54,6 +54,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use static_cell::StaticCell;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::ble::Ble;
 use crate::ctx::StackCtx;
 use crate::icd::CheckInHandler;
 use crate::reports::{PendingReports, ReportSink};
@@ -308,6 +309,7 @@ pub(crate) fn run_stack(
         identity,
         events,
         config.storage.icd().clone(),
+        Ble::new(config.bluetooth),
     ));
 
     // Construction mirrors
@@ -340,7 +342,18 @@ pub(crate) fn run_stack(
     let ex = async_executor::LocalExecutor::new();
 
     let transport = async {
-        match matter.run(&ctx.crypto, &socket, &socket, NoNetwork).await {
+        let run = async {
+            match &ctx.ble {
+                None => matter.run(&ctx.crypto, &socket, &socket, NoNetwork).await,
+                Some(ble) => {
+                    let send = ChainedNetwork::new(Address::is_btp, ble, &socket);
+                    let recv = ChainedNetwork::new(Address::is_btp, ble, &socket);
+                    // Boxed so that it takes up no space without Bluetooth.
+                    Box::pin(matter.run(&ctx.crypto, send, recv, NoNetwork)).await
+                }
+            }
+        };
+        match run.await {
             Ok(()) => tracing::error!("the Matter transport exited; stopping the stack"),
             Err(e) => {
                 tracing::error!("the Matter transport exited: Error::{e}; stopping the stack")

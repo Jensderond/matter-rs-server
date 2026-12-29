@@ -26,7 +26,7 @@ use rs_matter::transport::network::Address;
 
 use crate::ctx::{map_err, StackCtx, COMMISSION_TIMEOUT_SECS};
 use crate::noc::NocGenerator;
-use crate::ops::{addr_to_string, commissioner, discovery, fabrics, ip_of, payload};
+use crate::ops::{addr_to_string, bluetooth, commissioner, discovery, fabrics, ip_of, payload};
 
 /// How long to wait for a commissionable advertisement. Generous because a
 /// device that has just been power-cycled may take seconds to start advertising,
@@ -69,47 +69,16 @@ pub(crate) async fn commission<C: Crypto>(
     )
     .map_err(map_err)?;
 
-    // 3. Phase 1 — find the device, then PASE and ArmFailSafe .. AddNOC over it.
-    //
-    //    An address from the client is a hint that may be out of date, so as long as
-    //    the device has not joined, any failure there is followed by looking for it.
-    let first = join(ctx, &req.target, &req, &mut noc_generator).await;
-    let (_pase, device_fabric_index, addr) = match (first, &req.target) {
-        (Err(e), PaseTarget::Address { addr, otherwise, .. }) => {
-            tracing::info!("commissioning at {addr} failed, discovering the device instead: {}", e.message);
-            join(ctx, otherwise, &req, &mut noc_generator).await?
+    // 3. and 4. Get it onto our fabric.
+    let Commissioned { device_fabric_index, addr } = match (&req.target, &ctx.ble, &req.bluetooth) {
+        // Boxed, as it is large, and would take up its space without Bluetooth too.
+        (PaseTarget::Code { code }, Some(ble), Some(credentials)) => {
+            let (passcode, filter) = parse_pairing_code(code)?;
+            let device = (passcode, &filter);
+            Box::pin(bluetooth::commission(ctx, ble, credentials, device, &req, &mut noc_generator)).await?
         }
-        (joined, _) => joined?,
+        _ => over_network(ctx, &req, &mut noc_generator).await?,
     };
-
-    // 4. Phase 2 — CASE against the freshly-installed operational identity, then
-    //    CommissioningComplete.
-    //
-    //    The two 60s budgets add up to 120s against a failsafe the device armed
-    //    for 60 (`commissioner::FAIL_SAFE_SECS`), which
-    //    `complete_via_case` never re-arms — so a phase 1 that took 55s leaves
-    //    phase 2 about 5 useful seconds no matter what its own timeout says. The
-    //    two-phase 60s structure is kept deliberately (it is the spike's, and
-    //    shortening phase 2 would only move the failure earlier), but the message
-    //    has to name the real cause: the user's next action is a retry, which will
-    //    hit `BUSY_MESSAGE` until the failsafe finishes rolling back.
-    {
-        let fut = pin!(commissioner::complete_via_case(ctx, addr, req.node_id));
-        let timeout = pin!(Timer::after(Duration::from_secs(COMMISSION_TIMEOUT_SECS)));
-        match select(fut, timeout).await {
-            Either::First(r) => r.map_err(map_err)?,
-            Either::Second(()) => {
-                return Err(StackError::new(
-                    StackErrorKind::Timeout,
-                    format!(
-                        "CASE completion timed out after {COMMISSION_TIMEOUT_SECS}s; the device's \
-                         60s failsafe has expired, so it has rolled back the partial commissioning \
-                         and may report Busy for ~60s"
-                    ),
-                ))
-            }
-        }
-    }
 
     // 5. Name our fabric on the new node, so other administrators see it. Purely
     //    cosmetic, and the node is already commissioned — never fail here.
@@ -121,6 +90,84 @@ pub(crate) async fn commission<C: Crypto>(
     ctx.addrs.borrow_mut().insert(req.node_id, vec![ip_of(&address)]);
 
     Ok(CommissionOutcome { device_fabric_index: device_fabric_index.get(), address })
+}
+
+/// A device that is on our fabric now, and where.
+pub(super) struct Commissioned {
+    pub device_fabric_index: NonZeroU8,
+    pub addr: Address,
+}
+
+/// Commission a device that is on the IP network already.
+async fn over_network<C: Crypto>(
+    ctx: &StackCtx<C>,
+    req: &CommissionRequest,
+    noc_generator: &mut NocGenerator<'_>,
+) -> Result<Commissioned, StackError> {
+    // 3. Phase 1 — find the device, then PASE and ArmFailSafe .. AddNOC over it.
+    //
+    //    An address from the client is a hint that may be out of date, so as long as
+    //    the device has not joined, any failure there is followed by looking for it.
+    let first = join(ctx, &req.target, req, noc_generator).await;
+    let (_pase, device_fabric_index, addr) = match (first, &req.target) {
+        (Err(e), PaseTarget::Address { addr, otherwise, .. }) => {
+            tracing::info!("commissioning at {addr} failed, discovering the device instead: {}", e.message);
+            join(ctx, otherwise, req, noc_generator).await?
+        }
+        (joined, _) => joined?,
+    };
+    complete(ctx, addr, req.node_id).await?;
+    Ok(Commissioned { device_fabric_index, addr })
+}
+
+/// Commission the device on the IP network that `pase` is a session with.
+pub(super) async fn over_session<C: Crypto>(
+    ctx: &StackCtx<C>,
+    (pase, addr): (commissioner::PaseSession, Address),
+    noc_generator: &mut NocGenerator<'_>,
+    node_id: u64,
+) -> Result<Commissioned, StackError> {
+    let device_fabric_index = add(ctx, &pase, noc_generator, node_id).await?;
+    complete(ctx, addr, node_id).await?;
+    Ok(Commissioned { device_fabric_index, addr })
+}
+
+/// ArmFailSafe .. AddNOC, the rest of phase 1.
+async fn add<C: Crypto>(
+    ctx: &StackCtx<C>,
+    pase: &commissioner::PaseSession,
+    noc_generator: &mut NocGenerator<'_>,
+    node_id: u64,
+) -> Result<NonZeroU8, StackError> {
+    let limit = Duration::from_secs(COMMISSION_TIMEOUT_SECS);
+    within(limit, commissioner::add_to_fabric(ctx, pase, noc_generator, node_id), map_err).await
+}
+
+async fn complete<C: Crypto>(ctx: &StackCtx<C>, addr: Address, node_id: u64) -> Result<(), StackError> {
+    // 4. Phase 2 — CASE against the freshly-installed operational identity, then
+    //    CommissioningComplete.
+    //
+    //    The two 60s budgets add up to 120s against a failsafe the device armed
+    //    for 60 (`commissioner::FAIL_SAFE_SECS`), which
+    //    `complete_via_case` never re-arms — so a phase 1 that took 55s leaves
+    //    phase 2 about 5 useful seconds no matter what its own timeout says. The
+    //    two-phase 60s structure is kept deliberately (it is the spike's, and
+    //    shortening phase 2 would only move the failure earlier), but the message
+    //    has to name the real cause: the user's next action is a retry, which will
+    //    hit `BUSY_MESSAGE` until the failsafe finishes rolling back.
+    let fut = pin!(commissioner::complete_via_case(ctx, addr, node_id));
+    let timeout = pin!(Timer::after(Duration::from_secs(COMMISSION_TIMEOUT_SECS)));
+    match select(fut, timeout).await {
+        Either::First(r) => r.map_err(map_err),
+        Either::Second(()) => Err(StackError::new(
+            StackErrorKind::Timeout,
+            format!(
+                "CASE completion timed out after {COMMISSION_TIMEOUT_SECS}s; the device's \
+                 60s failsafe has expired, so it has rolled back the partial commissioning \
+                 and may report Busy for ~60s"
+            ),
+        )),
+    }
 }
 
 /// Phase 1 of [`commission`]: find `target` and add it to our fabric. The PASE session
@@ -149,8 +196,7 @@ async fn join<C: Crypto>(
     };
     let connect = first_reachable(&addrs, |addr| commissioner::PaseSession::establish(ctx, addr, passcode));
     let (pase, addr) = within(pase_limit, connect, pase_failed).await?;
-    let add = commissioner::add_to_fabric(ctx, &pase, noc_generator, req.node_id);
-    let fabric_index = within(limit, add, map_err).await?;
+    let fabric_index = add(ctx, &pase, noc_generator, req.node_id).await?;
     Ok((pase, fabric_index, addr))
 }
 
@@ -176,7 +222,7 @@ async fn within<T>(
 /// A failed PASE. `Invalid` is what rs-matter makes of a passcode that does not match,
 /// but also of a device that turns the session down for another reason: it does not
 /// say which. The first is by far the most common.
-fn pase_failed(e: Error) -> StackError {
+pub(super) fn pase_failed(e: Error) -> StackError {
     match e.code() {
         ErrorCode::Invalid => StackError::new(
             StackErrorKind::Sdk,
@@ -197,7 +243,7 @@ fn pase_failed(e: Error) -> StackError {
 /// Only a `TxTimeout` moves on to the next: nothing we sent was acknowledged, which
 /// is also what a send the kernel refused ends in. Anything else came from the device
 /// (a wrong passcode, say) or concerns us, and would be no different elsewhere.
-async fn first_reachable<T, F>(
+pub(super) async fn first_reachable<T, F>(
     addrs: &[Address],
     mut connect: impl FnMut(Address) -> F,
 ) -> Result<(T, Address), Error>
@@ -250,9 +296,18 @@ async fn resolve_target<C: Crypto>(
         }
     };
 
+    Ok((passcode, find_on_network(ctx, &filter, budget).await?))
+}
+
+/// The addresses, best first, of the first device on the IP network to match.
+pub(super) async fn find_on_network<C: Crypto>(
+    ctx: &StackCtx<C>,
+    filter: &CommissionableFilter,
+    budget: Duration,
+) -> Result<Vec<Address>, StackError> {
     // Through `browse_one` rather than the transport directly, so the wait for the
     // shared browse slot is bounded too — see its doc comment.
-    let (addrs, instance) = discovery::browse_one(ctx, &filter, budget).await.map_err(|e| {
+    let (addrs, instance) = discovery::browse_one(ctx, filter, budget).await.map_err(|e| {
         if e.kind != StackErrorKind::NodeUnreachable {
             return e;
         }
@@ -262,7 +317,7 @@ async fn resolve_target<C: Crypto>(
     let all: Vec<String> = addrs.iter().map(addr_to_string).collect();
     tracing::info!("discovered commissionable {instance:016X} at {}", all.join(", "));
 
-    Ok((passcode, addrs))
+    Ok(addrs)
 }
 
 /// A pairing code -> the passcode plus the mDNS filter that finds the device it
