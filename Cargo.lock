@@ -1598,6 +1598,7 @@ dependencies = [
  "embassy-time-queue-utils",
  "futures-lite",
  "if-addrs",
+ "log",
  "matter-rs-controller",
  "matter-rs-gen",
  "rand 0.10.5",

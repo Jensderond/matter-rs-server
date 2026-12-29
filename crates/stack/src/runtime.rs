@@ -36,9 +36,10 @@ use rs_matter::crypto::{default_crypto, Crypto};
 use rs_matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
 use rs_matter::dm::{EmptyHandler, Node};
 use rs_matter::error::{Error, ErrorCode};
-use rs_matter::im::{InteractionModel, InteractionModelState};
+use rs_matter::im::{InteractionModel, InteractionModelState, PROTO_ID_INTERACTION_MODEL};
 use rs_matter::persist::DirKvBlobStore;
-use rs_matter::respond::Responder;
+use rs_matter::respond::{ChainedExchangeHandler, Responder};
+use rs_matter::sc::SecureChannel;
 use rs_matter::transport::network::NoNetwork;
 use rs_matter::transport::MatterBuffers;
 use rs_matter::utils::init::InitMaybeUninit;
@@ -51,8 +52,9 @@ use static_cell::StaticCell;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::ctx::StackCtx;
+use crate::icd::CheckInHandler;
 use crate::reports::{PendingReports, ReportSink};
-use crate::{identity, mdns, ops, supervisor, ReadyInfo, StackConfig};
+use crate::{icd, identity, mdns, ops, supervisor, ReadyInfo, StackConfig};
 
 /// The reply half of a request. A dropped sender means the caller gave up (its
 /// WS connection closed, say), which is normal and never an error here.
@@ -180,8 +182,11 @@ static STACK_CLAIMED: AtomicBool = AtomicBool::new(false);
 /// `try_uninit`/`try_init` rather than `uninit`/`init`: the latter panic, and a
 /// panic in the body of the stack thread would kill the stack with no diagnosis
 /// reaching the caller.
+///
+/// `port` is the one of our socket. It is announced over mDNS, and that is where a
+/// battery device sends its Check-Ins.
 #[allow(clippy::type_complexity)]
-fn claim_statics() -> Option<(
+fn claim_statics(port: u16) -> Option<(
     &'static Matter<'static>,
     &'static ImBuffers,
     &'static InteractionModelState,
@@ -202,8 +207,7 @@ fn claim_statics() -> Option<(
         &TEST_DEV_DET,
         TEST_DEV_COMM,
         &TEST_DEV_ATT,
-        // Local port 0: kernel-picked, matching the ephemeral socket below.
-        0,
+        port,
     ));
     let buffers = IM_BUFFERS.try_uninit()?.init_with(ImBuffers::init());
     let im_state = IM_STATE.try_init(InteractionModelState::new())?;
@@ -218,11 +222,6 @@ pub(crate) fn run_stack(
     ready: oneshot::Sender<Result<ReadyInfo, String>>,
     rx: mpsc::UnboundedReceiver<StackRequest>,
 ) {
-    let Some((matter, buffers, im_state)) = claim_statics() else {
-        let _ = ready.send(Err(SECOND_STACK_MESSAGE.to_string()));
-        return;
-    };
-
     let socket = match create_dual_stack_socket() {
         Ok(s) => s,
         Err(e) => {
@@ -230,12 +229,23 @@ pub(crate) fn run_stack(
             return;
         }
     };
-    match socket.get_ref().local_addr() {
-        Ok(addr) => tracing::info!("Matter transport bound on {addr}"),
-        // Purely informational; a socket we just bound and cannot name is still
-        // a working socket.
-        Err(e) => tracing::debug!("could not read the local socket address: {e}"),
-    }
+    let port = match socket.get_ref().local_addr() {
+        Ok(addr) => {
+            tracing::info!("Matter transport bound on {addr}");
+            addr.port()
+        }
+        // A socket we just bound and cannot name is still a working socket, only not
+        // one that a device can find.
+        Err(e) => {
+            tracing::warn!("could not read the local socket address: {e}");
+            0
+        }
+    };
+
+    let Some((matter, buffers, im_state)) = claim_statics(port) else {
+        let _ = ready.send(Err(SECOND_STACK_MESSAGE.to_string()));
+        return;
+    };
 
     let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
 
@@ -277,7 +287,14 @@ pub(crate) fn run_stack(
         fabric_index: fab_idx.get(),
     }));
 
-    let ctx = Rc::new(StackCtx::new(matter, crypto, fab_idx, identity, events));
+    let ctx = Rc::new(StackCtx::new(
+        matter,
+        crypto,
+        fab_idx,
+        identity,
+        events,
+        config.storage.icd().clone(),
+    ));
 
     // The controller's own data model: no clusters served (empty node), it only
     // consumes reports. Construction mirrors
@@ -291,7 +308,14 @@ pub(crate) fn run_stack(
         ReportSink(ctx.clone()),
         im_state,
     );
-    let responder = Responder::new_default(&im);
+    // `Responder::new_default`, plus somebody who takes the Check-Ins.
+    let secure_channel = SecureChannel::new_with_handler(matter, &ctx.crypto, &im, CheckInHandler(ctx.clone()));
+    let responder = Responder::new(
+        "Responder",
+        ChainedExchangeHandler::new(PROTO_ID_INTERACTION_MODEL, &im, secure_channel),
+        matter,
+        0,
+    );
 
     let ex = async_executor::LocalExecutor::new();
 
@@ -512,6 +536,7 @@ fn forget_node(
 ///
 /// Every arm ignores the send result: a caller that gave up is normal.
 async fn handle_request<C: Crypto>(ctx: Rc<StackCtx<C>>, req: StackRequest) {
+    let Some(req) = icd::hold(&ctx, req).await else { return };
     match req {
         StackRequest::Commission { req, reply } => {
             let _ = reply.send(ops::commission::commission(&ctx, req).await);
