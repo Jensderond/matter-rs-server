@@ -1585,6 +1585,7 @@ dependencies = [
  "axum",
  "clap",
  "futures-util",
+ "if-addrs",
  "matter-rs-controller",
  "matter-rs-migrate",
  "matter-rs-stack",

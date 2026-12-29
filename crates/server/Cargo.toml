@@ -25,6 +25,8 @@ serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 futures-util = "0.3"
+# `--listen-address <interface>`; the stack crate uses it for `--primary-interface`.
+if-addrs = "0.15"
 # Matches `crates/stack`'s version/features exactly (that crate already pulls
 # it in for its dual-stack UDP socket, so this adds no new dependency to the
 # graph) — used here for the analogous dual-stack TCP bind in `main.rs`.

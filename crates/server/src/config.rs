@@ -28,6 +28,7 @@ pub struct Config {
     #[arg(long, env = "PORT", default_value_t = 5580)]
     pub port: u16,
 
+    /// An IP address, or the name of an interface for all of its addresses.
     /// Repeatable, and (via `value_delimiter`) also comma-splittable within one
     /// occurrence — the latter is what lets `LISTEN_ADDRESS` carry more than one
     /// address, since env vars have no equivalent of repeating a flag.
@@ -88,6 +89,17 @@ pub struct Config {
     pub enable_test_net_dcl: bool,
     #[arg(long = "production-mode", hide = true, default_value_t = false)]
     pub production_mode: bool,
+    #[arg(long = "disable-dcl-seed", env = "DISABLE_DCL_SEED", hide = true, default_value_t = false,
+          num_args = 0..=1, default_missing_value = "true", value_parser = parse_bool)]
+    pub disable_dcl_seed: bool,
+    #[arg(long = "disable-auto-subscription", env = "DISABLE_AUTO_SUBSCRIPTION", hide = true, default_value_t = false,
+          num_args = 0..=1, default_missing_value = "true", value_parser = parse_bool)]
+    pub disable_auto_subscription: bool,
+    // Strings, because an empty environment variable is an error for a path.
+    #[arg(long = "certificates-dir", env = "CERTIFICATES_DIR", hide = true)]
+    pub certificates_dir: Option<String>,
+    #[arg(long = "revocation-sets-dir", env = "REVOCATION_SETS_DIR", hide = true)]
+    pub revocation_sets_dir: Option<String>,
 }
 
 impl Config {
@@ -101,8 +113,23 @@ impl Config {
         if self.disable_dashboard { ignored.push("--disable-dashboard"); }
         if self.enable_test_net_dcl { ignored.push("--enable-test-net-dcl"); }
         if self.production_mode { ignored.push("--production-mode"); }
+        if self.disable_dcl_seed { ignored.push("--disable-dcl-seed"); }
         for flag in ignored {
             tracing::warn!("{flag} is not supported by matter-rs-server v1 and is ignored");
+        }
+        for (flag, value) in [
+            ("--certificates-dir", &self.certificates_dir),
+            ("--revocation-sets-dir", &self.revocation_sets_dir),
+        ] {
+            if value.as_ref().is_some_and(|dir| !dir.is_empty()) {
+                tracing::warn!(
+                    "{flag} is ignored: matter-rs-server does not check device attestation, so it \
+                     also accepts devices that are not certified or whose certificate was revoked"
+                );
+            }
+        }
+        if self.disable_auto_subscription {
+            tracing::warn!("--disable-auto-subscription is ignored: matter-rs-server always subscribes to every node");
         }
     }
 }
@@ -129,6 +156,10 @@ mod tests {
         "PRIMARY_INTERFACE",
         "DEFAULT_FABRIC_LABEL",
         "ENABLE_TIME_SYNC",
+        "DISABLE_DCL_SEED",
+        "DISABLE_AUTO_SUBSCRIPTION",
+        "CERTIFICATES_DIR",
+        "REVOCATION_SETS_DIR",
         "BLUETOOTH_ADAPTER",
         "BLE_PROXY",
     ];
@@ -192,9 +223,21 @@ mod tests {
                 "--disable-dashboard",
                 "--enable-test-net-dcl",
                 "--production-mode",
+                "--disable-dcl-seed",
+                "--disable-auto-subscription=yes",
+                "--certificates-dir", "/etc/paa",
+                "--revocation-sets-dir", "/etc/crl",
             ])
             .unwrap();
             assert!(c.ble_proxy); // captured, warned about at startup, never acted on
+            assert!(c.disable_dcl_seed && c.disable_auto_subscription);
+
+            // Nor may variables that a compose file leaves empty.
+            for var in ["DISABLE_DCL_SEED", "DISABLE_AUTO_SUBSCRIPTION", "CERTIFICATES_DIR", "REVOCATION_SETS_DIR"] {
+                std::env::set_var(var, "");
+            }
+            let c = Config::try_parse_from(["matter-rs-server"]).unwrap();
+            assert!(!c.disable_dcl_seed && !c.disable_auto_subscription);
         });
     }
 

@@ -6,7 +6,7 @@ use clap::Parser;
 use matter_rs_controller::stack_api::{Stack, StackEvent};
 use matter_rs_controller::storage::{normalize_fabric_label, Storage};
 use matter_rs_controller::time_sync;
-use matter_rs_server::{config::Config, http, import, logging};
+use matter_rs_server::{config::Config, http, import, listen, logging};
 use socket2::{Domain, Protocol, Socket, Type};
 
 /// How long the Matter stack gets to establish (or load) the fabric identity
@@ -222,12 +222,19 @@ async fn main() {
     let router = http::build_router(state);
 
     // Bind each --listen-address (or all interfaces when none given).
-    let is_default_bind = config.listen_address.is_empty();
+    let listen_address = match listen::addresses(&config.listen_address) {
+        Ok(addresses) => addresses,
+        Err(e) => {
+            stack.shutdown().await;
+            fatal(&format!("cannot list the network interfaces for --listen-address: {e}"));
+        }
+    };
+    let is_default_bind = listen_address.is_empty();
     let addrs: Vec<String> = if is_default_bind {
         tracing::warn!("no --listen-address given; binding all interfaces");
         vec![format!("[::]:{}", config.port)]
     } else {
-        config.listen_address.iter().map(|a| {
+        listen_address.iter().map(|a| {
             if a.contains(':') { format!("[{}]:{}", a, config.port) } else { format!("{}:{}", a, config.port) }
         }).collect()
     };
