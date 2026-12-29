@@ -57,6 +57,7 @@ the internet. The log then says "declined the provided time", and that is fine.
   time in the same form. The test machine had no synchronized clock, so for this the
   answer of the kernel was replaced by "synchronized".
 - With the real answer of that machine, the server logged the warning and sent nothing.
-- The repeat after 24 hours, devices that connect later, and the answer to a device that
-  lost its time: only in unit tests.
+- When that device reported that it lost its time, it got it again at once, and not a
+  second time two seconds later.
+- The repeat after 24 hours and devices that connect later: only in unit tests.
 - Not tested on real devices, in a Docker container, or on a host with a time service.
