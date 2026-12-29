@@ -222,7 +222,8 @@ fn schedule(cmd: &CommandMessage) -> Schedule {
         "start_listening" | "server_info" | "get_nodes" | "get_node" | "diagnostics"
         | "set_wifi_credentials" | "set_thread_dataset" | "remove_wifi_credentials"
         | "remove_thread_dataset" | "get_all_credentials" | "get_fabric_label"
-        | "get_vendor_names" | "get_loglevel" | "set_loglevel" => Schedule::Inline,
+        | "get_vendor_names" | "get_loglevel" | "set_loglevel"
+        | "parse_onboarding_payload" => Schedule::Inline,
 
         "device_command" | "read_attribute"
         | "write_attribute" | "interview_node"
