@@ -229,6 +229,10 @@ async fn main() {
         log_control,
         relay_rx,
     );
+    if !config.disable_thread_diagnostics {
+        let found = controller.enable_thread_diagnostics(config.thread_rest_probe_port);
+        matter_rs_stack::border_routers::spawn(found, config.primary_interface.clone());
+    }
 
     controller.spawn_custom_cluster_poller(Duration::from_secs(config.custom_cluster_poll_interval));
     controller.set_updates(dcl, ota.clone());

@@ -14,6 +14,9 @@
 //!    *before* `start_listening` takes its node snapshot: older events are in
 //!    the snapshot already, and whatever lands while it is being built is sent
 //!    after the reply. A client may see such a change twice, but never miss it.
+//!    The exception is [`opt_in_event`]: those events go to the connections that
+//!    used the matching command, listening or not. A client from before they
+//!    existed may not survive an event it does not know.
 //! 5. Commands run concurrently: anything that may wait on a device gets its own
 //!    task, so one offline node cannot hold up the other commands, the events,
 //!    the pings or the shutdown of a connection (Home Assistant uses exactly
@@ -25,7 +28,7 @@
 //!    sends a `{"event":"server_shutdown","data":null}` frame and closes
 //!    the connection, regardless of listening state.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -113,6 +116,7 @@ async fn handle_connection(mut socket: WebSocket, state: AppState, peer: Option<
     let mut events = state.controller.subscribe_events();
     let mut shutdown = state.shutdown.clone();
     let mut listening = false;
+    let mut opted_in: HashSet<&'static str> = HashSet::new();
     // Declared after `_close_guard`, so dropped before it: `Commands::spawn`
     // relies on the receiver being gone by the time `connection_closed` runs.
     let (reply_tx, mut replies) = mpsc::unbounded_channel::<String>();
@@ -138,6 +142,10 @@ async fn handle_connection(mut socket: WebSocket, state: AppState, peer: Option<
                         continue;
                     }
                 };
+                // Even when the command fails: it is the client that shows it knows them.
+                opted_in.extend(opt_in_event(&cmd.command));
+                // Opted-in events the switch to a new receiver would lose.
+                let mut held_back = Vec::new();
                 let frame = match schedule(&cmd) {
                     Schedule::Inline => {
                         let starts_listening = cmd.command == "start_listening" && !listening;
@@ -148,10 +156,12 @@ async fn handle_connection(mut socket: WebSocket, state: AppState, peer: Option<
                             // until its next change. The controller updates its
                             // registry before it publishes, so everything the old
                             // receiver still held is in the snapshot.
-                            events = state.controller.subscribe_events();
+                            let mut old = std::mem::replace(&mut events, state.controller.subscribe_events());
+                            held_back.extend(std::iter::from_fn(|| old.try_recv().ok())
+                                .filter(|ev| opted_in.contains(ev.event.as_str())));
                         }
                         let (frame, ok) = execute(&*state.controller, conn, cmd).await;
-                        if listening && !forward_pending(&mut socket, &mut events).await { return; }
+                        if listening && !forward_pending(&mut socket, &mut events, &opted_in).await { return; }
                         listening |= starts_listening && ok;
                         Some(frame)
                     }
@@ -161,20 +171,24 @@ async fn handle_connection(mut socket: WebSocket, state: AppState, peer: Option<
                 if let Some(frame) = frame {
                     if socket.send(Message::Text(frame.into())).await.is_err() { return; }
                 }
+                for ev in held_back {
+                    let frame = serde_json::to_string(&ev).unwrap();
+                    if socket.send(Message::Text(frame.into())).await.is_err() { return; }
+                }
             }
             // `commands` keeps a sender, so this never yields `None`.
             Some(frame) = replies.recv() => {
                 commands.pending -= 1;
-                if listening && !forward_pending(&mut socket, &mut events).await { return; }
+                if listening && !forward_pending(&mut socket, &mut events, &opted_in).await { return; }
                 if socket.send(Message::Text(frame.into())).await.is_err() { return; }
             }
             ev = events.recv() => {
                 match ev {
-                    Ok(ev) if listening => {
+                    Ok(ev) if is_wanted(&ev.event, listening, &opted_in) => {
                         let frame = serde_json::to_string(&ev).unwrap();
                         if socket.send(Message::Text(frame.into())).await.is_err() { return; }
                     }
-                    Ok(_) => {}                       // not listening: drop
+                    Ok(_) => {}                       // not for this client: drop
                     // The consumer (this connection) fell behind the broadcast buffer
                     // and lost `n` events. That is a real gap in what the client sees,
                     // so it earns a warning even though we keep serving — there is no
@@ -214,19 +228,37 @@ async fn handle_connection(mut socket: WebSocket, state: AppState, peer: Option<
 /// Sends the events that are waiting, ahead of a reply: what a command changed reaches
 /// the client before the command's result, as with matterjs-server. False when the
 /// client is gone.
-async fn forward_pending(socket: &mut WebSocket, events: &mut broadcast::Receiver<EventMessage>) -> bool {
+async fn forward_pending(
+    socket: &mut WebSocket, events: &mut broadcast::Receiver<EventMessage>, opted_in: &HashSet<&str>,
+) -> bool {
     // No more than are waiting now, or a busy sender could hold up the reply.
     for _ in 0..events.len() {
         match events.try_recv() {
-            Ok(ev) => {
+            Ok(ev) if is_wanted(&ev.event, true, opted_in) => {
                 let frame = serde_json::to_string(&ev).unwrap();
                 if socket.send(Message::Text(frame.into())).await.is_err() { return false; }
             }
+            Ok(_) => {}
             Err(TryRecvError::Lagged(n)) => tracing::warn!("connection dropped {n} events (slow consumer)"),
             Err(_) => break,
         }
     }
     true
+}
+
+const OPT_IN_EVENTS: &[&str] = &["network_topology_updated", "thread_diagnostics_updated"];
+
+/// The event a connection receives from now on because it used this command.
+fn opt_in_event(command: &str) -> Option<&'static str> {
+    match command {
+        "get_network_topology" => Some("network_topology_updated"),
+        "get_thread_diagnostics" | "get_thread_border_routers" => Some("thread_diagnostics_updated"),
+        _ => None,
+    }
+}
+
+fn is_wanted(event: &str, listening: bool, opted_in: &HashSet<&str>) -> bool {
+    if OPT_IN_EVENTS.contains(&event) { opted_in.contains(event) } else { listening }
 }
 
 /// How a command runs relative to the others on its connection.
@@ -410,6 +442,18 @@ mod tests {
 
     fn schedule_of(command: &str, args: serde_json::Value) -> Schedule {
         schedule(&serde_json::from_value(json!({"message_id": "1", "command": command, "args": args})).unwrap())
+    }
+
+    #[test]
+    fn opt_in_events_go_to_who_asked_for_them_only() {
+        let opted_in: HashSet<_> = opt_in_event("get_thread_border_routers").into_iter().collect();
+        assert!(is_wanted("thread_diagnostics_updated", false, &opted_in));
+        assert!(!is_wanted("network_topology_updated", true, &opted_in));
+        assert!(is_wanted("node_updated", true, &opted_in));
+        assert!(!is_wanted("node_updated", false, &opted_in));
+        assert!(["get_network_topology", "get_thread_diagnostics"].iter()
+            .all(|c| OPT_IN_EVENTS.contains(&opt_in_event(c).unwrap())));
+        assert_eq!(opt_in_event("start_listening"), None);
     }
 
     #[test]

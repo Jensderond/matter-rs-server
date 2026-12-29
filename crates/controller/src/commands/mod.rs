@@ -10,6 +10,7 @@ pub mod raw_interaction;
 pub mod atomic_write;
 pub mod nodes;
 pub mod ota;
+pub mod thread;
 
 use serde_json::{Map, Value};
 

@@ -12,6 +12,7 @@ use std::sync::Mutex;
 
 use matter_rs_wire::envelope::{CommandMessage, EventMessage};
 use matter_rs_wire::error::ServerErrorCode;
+use matter_rs_wire::node::MatterNodeData;
 use serde_json::{json, Map, Value};
 
 use crate::api::CommandError;
@@ -41,6 +42,22 @@ impl TestNodes {
 
     pub fn all(&self, only_available: bool) -> Vec<Value> {
         lock(&self.0).values().filter(|n| !only_available || n["available"] == true).cloned().collect()
+    }
+
+    /// The part of the nodes that the network map is made from.
+    pub fn for_the_map(&self) -> Vec<MatterNodeData> {
+        lock(&self.0).iter().map(|(node_id, node)| MatterNodeData {
+            node_id: *node_id,
+            date_commissioned: String::new(),
+            last_interview: String::new(),
+            interview_version: 0,
+            available: node["available"] == true,
+            is_bridge: node["is_bridge"] == true,
+            attributes: node["attributes"].as_object().cloned().unwrap_or_default(),
+            attribute_subscriptions: vec![],
+            matter_version: None,
+            endpoint_parents: Default::default(),
+        }).collect()
     }
 
     /// Adds the nodes under new ids, and returns them.
@@ -322,6 +339,9 @@ mod tests {
             assert_eq!(e.details, format!("Node {FIRST} does not exist"), "{command}");
         }
         assert!(events.try_recv().is_err());
+
+        let map = call(&r, "get_network_topology", json!({})).await.unwrap();
+        assert_eq!((&map["nodes"][0]["node_id"], &map["nodes"][0]["available"]), (&json!(FIRST), &json!(true)));
 
         assert_eq!(call(&r, "interview_node", on(json!({}))).await.unwrap(), Value::Null);
         let updated = events.try_recv().unwrap();

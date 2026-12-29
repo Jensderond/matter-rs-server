@@ -42,12 +42,12 @@ pub(crate) const DEFAULT_HOSTNAME: &str = "matter-rs-server";
 
 /// The interface addresses mDNS binds and advertises on.
 #[derive(Debug)]
-struct Iface {
+pub(crate) struct Iface {
     /// Interface name, for logging only.
-    name: String,
-    ipv4: std::net::Ipv4Addr,
+    pub(crate) name: String,
+    pub(crate) ipv4: std::net::Ipv4Addr,
     ipv6: std::net::Ipv6Addr,
-    index: u32,
+    pub(crate) index: u32,
 }
 
 /// Delay before the first new attempt, doubled for every further failure in a row.
@@ -115,8 +115,7 @@ async fn run_builtin_mdns<C: Crypto>(
         .map_err(|e| iface_error(format!("enumerating network interfaces failed: {e}")))?;
     tracing::debug!("available network interfaces: {all:?}");
 
-    let default_route = if iface.is_none() { default_route_interface() } else { None };
-    let selected = select_interface(&all, iface, default_route.as_deref())?;
+    let selected = current_interface(&all, iface)?;
     tracing::info!(
         "using network interface {} with {}/{} for mDNS",
         selected.name,
@@ -295,6 +294,12 @@ fn select_interface(
             })
         })
         .ok_or_else(|| iface_error("no network interface suitable for mDNS".to_string()))
+}
+
+/// [`select_interface`] with the default route as it is now.
+pub(crate) fn current_interface(all: &[if_addrs::Interface], forced: Option<&str>) -> Result<Iface, Error> {
+    let default_route = if forced.is_none() { default_route_interface() } else { None };
+    select_interface(all, forced, default_route.as_deref())
 }
 
 /// The interface of the IPv4 default route. `None` when there is none, and on

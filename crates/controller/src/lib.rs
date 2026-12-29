@@ -1,4 +1,5 @@
 pub mod addr;
+pub mod border_routers;
 pub mod api;
 pub mod stub;
 pub mod storage;
@@ -9,6 +10,8 @@ pub mod endpoint_parents;
 pub mod interactions;
 pub mod node_manager;
 pub mod real;
+pub mod thread;
+pub mod topology;
 pub mod commands;
 pub mod vendors;
 pub mod custom_cluster_poller;

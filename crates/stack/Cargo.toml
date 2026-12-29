@@ -20,6 +20,8 @@ futures-lite = "2"
 static_cell = "1"
 socket2 = { version = "0.5", features = ["all"] }
 if-addrs = "0.15"
+# DNS messages. The version rs-matter uses.
+domain = { version = "0.12", default-features = false, features = ["std"] }
 rand = "0.10"
 base64 = "0.22"
 serde_json.workspace = true

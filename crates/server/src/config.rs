@@ -101,6 +101,18 @@ pub struct Config {
           action = clap::ArgAction::Set, value_parser = parse_bool)]
     pub dcl_offline: bool,
 
+    /// No search for Thread border routers, and no diagnostics from them. Takes an
+    /// optional value, like the environment variable does.
+    #[arg(long = "disable-thread-diagnostics", env = "DISABLE_THREAD_DIAGNOSTICS", value_parser = parse_bool,
+          num_args = 0..=1, default_value_t = false, default_missing_value = "true")]
+    pub disable_thread_diagnostics: bool,
+
+    /// The port of the OpenThread REST API on a border router.
+    #[arg(long = "thread-rest-probe-port", env = "THREAD_REST_PROBE_PORT",
+          default_value_t = matter_rs_controller::thread::diagnostics::DEFAULT_REST_PORT,
+          value_parser = clap::value_parser!(u16).range(1..))]
+    pub thread_rest_probe_port: u16,
+
     // ---- accepted-but-ignored (out of scope in v1; see design spec) ----
     #[arg(long = "bluetooth-adapter", env = "BLUETOOTH_ADAPTER", hide = true)]
     pub bluetooth_adapter: Option<u32>,
@@ -155,6 +167,8 @@ mod tests {
         "OTA_UPLOAD_MAX_SIZE_MB",
         "ENABLE_TEST_NET_DCL",
         "DCL_OFFLINE",
+        "DISABLE_THREAD_DIAGNOSTICS",
+        "THREAD_REST_PROBE_PORT",
     ];
 
     /// Clears every `Config` env binding, then runs `f` while holding
@@ -271,6 +285,30 @@ mod tests {
             .unwrap();
             assert_eq!(c.allowed_origin, vec!["http://ha.local:8123", "https://ha.example"]);
             assert!(Config::try_parse_from(["matter-rs-server", "--allowed-origin", "ha.local"]).is_err());
+        });
+    }
+
+    #[test]
+    fn thread_flags_parse_like_node_server() {
+        with_clean_env(|| {
+            let parse = |args: &[&str]| Config::try_parse_from([&["matter-rs-server"], args].concat());
+            let c = parse(&[]).unwrap();
+            assert_eq!((c.disable_thread_diagnostics, c.thread_rest_probe_port), (false, 8081));
+            // Bare, also with another flag behind it, and with a value.
+            assert!(parse(&["--disable-thread-diagnostics", "--port", "1"]).unwrap().disable_thread_diagnostics);
+            assert!(!parse(&["--disable-thread-diagnostics", "off"]).unwrap().disable_thread_diagnostics);
+            assert!(parse(&["--disable-thread-diagnostics=maybe"]).is_err());
+            assert_eq!(parse(&["--thread-rest-probe-port", "80"]).unwrap().thread_rest_probe_port, 80);
+            assert!(parse(&["--thread-rest-probe-port", "0"]).is_err());
+
+            std::env::set_var("THREAD_REST_PROBE_PORT", "8082");
+            for (value, disabled) in [("Yes", true), ("1", true), ("", false), ("0", false)] {
+                std::env::set_var("DISABLE_THREAD_DIAGNOSTICS", value);
+                let c = parse(&[]).unwrap();
+                assert_eq!((c.disable_thread_diagnostics, c.thread_rest_probe_port), (disabled, 8082), "{value:?}");
+            }
+            std::env::remove_var("DISABLE_THREAD_DIAGNOSTICS");
+            std::env::remove_var("THREAD_REST_PROBE_PORT");
         });
     }
 
