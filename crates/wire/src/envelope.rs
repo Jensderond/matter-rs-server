@@ -33,17 +33,33 @@ pub struct SuccessResult {
     pub result: Value,
 }
 
-/// Outbound error: {"message_id", "error_code", "details"}.
+/// Outbound error: {"message_id", "error_code", "details"}, plus the fields of
+/// [`ErrorExtra`] that are known.
 #[derive(Debug, Clone, Serialize)]
 pub struct ErrorResult {
     pub message_id: String,
     pub error_code: u16,
     pub details: String,
+    #[serde(flatten)]
+    pub extra: ErrorExtra,
+}
+
+/// What schema 14 adds to an error, each left out when there is nothing to say.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ErrorExtra {
+    /// The Interaction Model status a device answered with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_status: Option<u8>,
+    /// Why commissioning failed, or why a pairing code was refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
 }
 
 impl ErrorResult {
     pub fn new(message_id: String, code: ServerErrorCode, details: String) -> Self {
-        Self { message_id, error_code: code.code(), details }
+        Self { message_id, error_code: code.code(), details, extra: ErrorExtra::default() }
     }
 }
 
@@ -100,6 +116,15 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&e).unwrap(),
             r#"{"message_id":"1","error_code":9,"details":"nope"}"#
+        );
+
+        let e = ErrorResult {
+            extra: ErrorExtra { status: Some(1), cluster_status: Some(2), reason: Some("timeout") },
+            ..e
+        };
+        assert_eq!(
+            serde_json::to_string(&e).unwrap(),
+            r#"{"message_id":"1","error_code":9,"details":"nope","status":1,"cluster_status":2,"reason":"timeout"}"#
         );
     }
 

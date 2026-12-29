@@ -85,6 +85,10 @@ The manuals are in the `docs` directory:
   — Common problems and what to do about them
 - **[Configuration](https://github.com/Jensderond/matter-rs-server/blob/master/docs/configuration.md)**
   — Options, endpoints, and stored files
+- **[WebSocket API additions](https://github.com/Jensderond/matter-rs-server/blob/master/docs/websocket-api-additions.md)**
+  — What the API has on top of schema 13, for developers of clients
+- **[Vendor clusters and test nodes](https://github.com/Jensderond/matter-rs-server/blob/master/docs/vendor-clusters-and-test-nodes.md)**
+  — Functions that only some makers have, and trying a device you do not own
 - **[Known limitations](https://github.com/Jensderond/matter-rs-server/blob/master/docs/limitations.md)**
   — What is missing, and where it differs from matterjs-server
 - **[Development](https://github.com/Jensderond/matter-rs-server/blob/master/docs/development.md)**

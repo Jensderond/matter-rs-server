@@ -15,7 +15,8 @@ use matter_rs_wire::error::ServerErrorCode;
 use serde_json::{json, Map, Value};
 
 use crate::api::CommandError;
-use crate::commands::interaction::parse_attribute_path;
+use crate::commands::interaction::{is_well_formed, parse_attribute_path};
+use crate::commands::raw_interaction::batched_commands;
 use crate::commands::{err, invalid, narrow, require_str, require_u64};
 use crate::lock::lock;
 use crate::real::MatterController;
@@ -119,8 +120,11 @@ pub fn handle_command(c: &MatterController, cmd: &CommandMessage) -> Option<Resu
             None => Err(not_exists(node_id)),
         },
         // matterjs-server answers the rest without looking whether the node exists.
-        "write_attribute" => write_attribute(args),
+        "write_attribute" | "write_atomic_attribute" => write_attribute(&cmd.command, args),
         "device_command" => device_command(args),
+        "batched_device_commands" => batched_commands(args)
+            .map(|commands| commands.iter().map(|_| json!({"status": 0})).collect()),
+        "read" => Err(invalid("read and subscribe are not supported for test nodes")),
         "get_node_ip_addresses" => Ok(json!(["0.0.0.0", "0000:1111:2222:3333:4444"])),
         "ping_node" => Ok(json!({"0.0.0.0": true, "0000:1111:2222:3333:4444": true})),
         "get_icd_state" | "register_icd" | "unregister_icd" | "resync_icd" =>
@@ -175,13 +179,17 @@ fn read_attribute(c: &MatterController, node_id: u64, args: &Map<String, Value>)
 }
 
 /// Reports success; the node keeps its value.
-fn write_attribute(args: &Map<String, Value>) -> Result<Value, CommandError> {
-    let path = parse_attribute_path(require_str(args, "attribute_path")?)?;
+fn write_attribute(command: &str, args: &Map<String, Value>) -> Result<Value, CommandError> {
+    let path = require_str(args, "attribute_path")?;
+    if !is_well_formed(path, 3) {
+        return Err(invalid(format!("{command} needs attribute_path as endpoint/cluster/attribute")));
+    }
+    let path = parse_attribute_path(path)?;
     let (Some(cluster), Some(attribute)) = (path.cluster, path.attribute) else {
-        return Err(invalid("write_attribute supports a wildcard only for the endpoint in attribute_path"));
+        return Err(invalid(format!("{command} supports a wildcard only for the endpoint in attribute_path")));
     };
     let endpoint = path.endpoint
-        .ok_or_else(|| invalid("write_attribute to a test node needs a specific endpoint"))?;
+        .ok_or_else(|| invalid(format!("{command} to a test node needs a specific endpoint")))?;
     Ok(json!([{
         "Path": { "EndpointId": endpoint, "ClusterId": cluster, "AttributeId": attribute },
         "Status": 0
@@ -294,6 +302,14 @@ mod tests {
         assert_eq!(read(json!("1/6/0")).await.unwrap(), json!({"1/6/0": true}));
         assert_eq!(write("*/6/0").await.unwrap_err().details, "write_attribute to a test node needs a specific endpoint");
         assert_eq!(write("1/6/*").await.unwrap_err().code.code(), 8);
+        assert_eq!(write("l/6/0").await.unwrap_err().code.code(), 8);
+        let atomic = on(json!({"attribute_path": "1/513/80", "value": [], "skip_data_version_check": true}));
+        assert_eq!(call(&r, "write_atomic_attribute", atomic).await.unwrap()[0]["Status"], 0);
+        assert_eq!(call(&r, "read", on(json!({"attribute_paths": ["1/6/0"]}))).await.unwrap_err().details,
+                   "read and subscribe are not supported for test nodes");
+        let toggle = json!({"endpoint_id": 1, "cluster_id": 6, "command_name": "toggle"});
+        assert_eq!(call(&r, "batched_device_commands", on(json!({"commands": [toggle, toggle]}))).await.unwrap(),
+                   json!([{"status": 0}, {"status": 0}]));
 
         let toggle = on(json!({"endpoint_id": 1, "cluster_id": 6, "command_name": "toggle", "payload": {}}));
         assert_eq!(call(&r, "device_command", toggle).await.unwrap(), Value::Null);

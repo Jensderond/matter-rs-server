@@ -180,7 +180,7 @@ fn handle_event(
     }
 }
 
-fn build_node_event(node_id: u64, event: NodeEventData) -> MatterNodeEvent {
+pub(crate) fn build_node_event(node_id: u64, event: NodeEventData) -> MatterNodeEvent {
     MatterNodeEvent {
         node_id,
         endpoint_id: event.endpoint_id,

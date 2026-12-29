@@ -19,6 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use matter_rs_controller::interactions::{
+    BatchRequest, CommandResult, OnboardingPayload, ReadReport, ReadRequest, WriteRequest, WriteStatus,
+};
 use matter_rs_controller::stack_api::{
     AttributePathSpec, CommissionOutcome, CommissionRequest, DeviceFabric, DiscoveredDevice, Stack,
     StackError, StackErrorKind, StackEvent, WindowInfo,
@@ -193,15 +196,33 @@ impl Stack for StackHandle {
         attribute: u32,
         value: Value,
     ) -> Result<u8, StackError> {
-        self.request(|reply| StackRequest::Write {
+        let req = WriteRequest {
             node_id,
-            endpoint,
+            endpoint: Some(endpoint),
             cluster,
             attribute,
             value,
-            reply,
-        })
-        .await
+            timed_ms: None,
+            data_version: None,
+        };
+        // With an endpoint named there is always a status.
+        Ok(self.write(req).await?.first().map_or(0, |w| w.status.status))
+    }
+
+    fn parse_onboarding_payload(&self, code: &str) -> Result<OnboardingPayload, StackError> {
+        ops::payload::parse(code)
+    }
+
+    async fn read(&self, req: ReadRequest) -> Result<ReadReport, StackError> {
+        self.request(|reply| StackRequest::ReadReport { req, reply }).await
+    }
+
+    async fn write(&self, req: WriteRequest) -> Result<Vec<WriteStatus>, StackError> {
+        self.request(|reply| StackRequest::Write { req, reply }).await
+    }
+
+    async fn invoke_batch(&self, req: BatchRequest) -> Result<Vec<CommandResult>, StackError> {
+        self.request(|reply| StackRequest::InvokeBatch { req, reply }).await
     }
 
     async fn invoke(
@@ -397,6 +418,7 @@ mod tests {
             node_id: 1,
             target: PaseTarget::Code { code: "MT:0000".into() },
             fabric_label: "HomeAssistant".into(),
+            discovery_timeout: None,
         };
         assert_eq!(
             handle.commission(commission).await.unwrap_err().message,

@@ -421,7 +421,7 @@ pub(crate) fn walk_events(
     }
 }
 
-fn node_event(data: &EventData<'_>) -> NodeEventData {
+pub(crate) fn node_event(data: &EventData<'_>) -> NodeEventData {
     let (timestamp, timestamp_type) = convert_timestamp(&data.timestamp);
     let cluster_id = data.path.cluster.unwrap_or(0);
     let event_id = data.path.event.unwrap_or(0);

@@ -21,8 +21,8 @@ Differences from matterjs-server:
   check the length of the lists that have a fixed or limited length.
 - In Yeelight's `updateTopology`, the entries must be 0 to 3. That is not
   checked.
-- Apple's `applePresetParticipationList` can be read but not written: it needs
-  an atomic write, which the server does not support.
+- Apple's `applePresetParticipationList` needs `write_atomic_attribute`; a
+  device refuses it with `write_attribute`. We have not tried this on a device.
 
 ## Polling
 
@@ -58,7 +58,8 @@ Test nodes are in memory only, so a restart removes them, and `remove_node` does
 too. The server never contacts a device for them:
 
 - `read_attribute` answers from the file.
-- `device_command` and `write_attribute` report success and change nothing.
+- `device_command`, `batched_device_commands`, `write_attribute` and
+  `write_atomic_attribute` report success and change nothing.
 - `ping_node` and `get_node_ip_addresses` give a made-up answer.
 - Commands that make no sense for them, such as `open_commissioning_window`,
   fail with "Node … does not exist".

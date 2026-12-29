@@ -27,7 +27,8 @@ with exit code 1 if there is no answer.
 The server has two:
 
 - **`GET /health`** — The version and the number of devices, as JSON
-- **`/ws`** — The WebSocket API of python-matter-server, schema 13
+- **`/ws`** — The WebSocket API of python-matter-server, schema 13, with some
+  [additions](websocket-api-additions.md)
 
 Commands on one connection run concurrently, so an unreachable node does not
 hold up the rest, and replies can arrive in a different order than the requests

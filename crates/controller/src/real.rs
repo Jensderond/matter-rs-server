@@ -44,6 +44,7 @@ pub struct MatterController {
     pub(crate) label_owner: Mutex<Option<ConnId>>,
     pub(crate) log: Arc<dyn LogLevels>,
     pub(crate) test_nodes: TestNodes,
+    pub(crate) atomic_writes: commands::atomic_write::OpenWrites,
 }
 
 impl MatterController {
@@ -71,6 +72,7 @@ impl MatterController {
             alloc_lock: tokio::sync::Mutex::new(()),
             events, history, label_locked, label_owner: Mutex::new(None), log,
             test_nodes: TestNodes::default(),
+            atomic_writes: Default::default(),
         });
 
         // Kick off supervisors for every already-commissioned node.
@@ -178,6 +180,10 @@ impl Controller for MatterController {
             "read_attribute" => commands::interaction::read_attribute(self, args).await,
             "write_attribute" => commands::interaction::write_attribute(self, args).await,
             "device_command" => commands::interaction::device_command(self, args).await,
+            "read" => commands::raw_interaction::read(self, args).await,
+            "batched_device_commands" => commands::raw_interaction::batched_device_commands(self, args).await,
+            "write_atomic_attribute" => commands::atomic_write::write_atomic_attribute(self, args).await,
+            "parse_onboarding_payload" => commands::onboarding::parse_onboarding_payload(self, args),
             "commission_with_code" => commands::commissioning::commission_with_code(self, args).await,
             "commission_on_network" => commands::commissioning::commission_on_network(self, args).await,
             "open_commissioning_window" => commands::commissioning::open_commissioning_window(self, args).await,

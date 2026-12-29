@@ -82,6 +82,7 @@ pub fn build_node_data(record: &NodeRecord, available: bool) -> MatterNodeData {
         attributes: record.attributes.clone(),
         attribute_subscriptions: vec![],
         matter_version: matter_version(&record.attributes),
+        endpoint_parents: crate::endpoint_parents::endpoint_parents(&record.attributes),
     }
 }
 

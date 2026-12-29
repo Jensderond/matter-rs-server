@@ -20,6 +20,7 @@ use matter_rs_controller::stack_api::{StackError, StackErrorKind, StackEvent};
 use matter_rs_controller::storage::ServerIdentity;
 use rs_matter::crypto::Crypto;
 use rs_matter::error::{Error, ErrorCode};
+use rs_matter::im::IMStatusCode;
 use rs_matter::Matter;
 
 /// Node-compatible wording: a failed commissioning attempt leaves the device's
@@ -175,13 +176,52 @@ pub(crate) fn map_err(e: Error) -> StackError {
 /// which rs-matter's client converts via `IMStatusCode::to_error_code`
 /// (`rs-matter-ref/rs-matter/src/im/client.rs:960`).
 pub(crate) fn map_err_established(e: Error) -> StackError {
-    match e.code() {
+    let status = answered_status(e.code());
+    let error = match e.code() {
         ErrorCode::NotFound => StackError::new(
             StackErrorKind::Sdk,
             "device answered with IM status NotFound (0x8b)",
         ),
         _ => map_err(e),
+    };
+    match status {
+        Some(status) => error.with_status(status as u8, None),
+        None => error,
     }
+}
+
+/// The IM status a device answered a whole request with, from the error rs-matter's
+/// client made of it (`IMStatusCode::to_error_code`).
+///
+/// Only for the errors that stand for one status, and that nothing else on an open
+/// exchange raises. Every status rs-matter has no error for is an
+/// `ErrorCode::Failure`, and which one it was is lost.
+fn answered_status(code: ErrorCode) -> Option<IMStatusCode> {
+    use ErrorCode::*;
+    matches!(
+        code,
+        UnsupportedAccess
+            | InvalidAction
+            | CommandNotFound
+            | InvalidCommand
+            | AttributeNotFound
+            | ConstraintError
+            | DynamicConstraintError
+            | ResourceExhausted
+            | NotFound
+            | InvalidDataType
+            | DataVersionMismatch
+            | Busy
+            | NodeNotFound
+            | EndpointNotFound
+            | ClusterNotFound
+            | EventNotFound
+            | NeedsTimedInteraction
+            | FailSafeRequired
+            | InvalidTransportType
+            | InvalidInState
+    )
+    .then(|| code.into())
 }
 
 /// Run `fut` under a wall-clock budget, mapping both outcomes onto `StackError`.
@@ -217,6 +257,7 @@ pub(crate) async fn with_timeout_mapped<T>(
 mod tests {
     use super::*;
     use embassy_futures::block_on;
+    use rs_matter::tlv::{FromTLV as _, TLVElement, TLVTag, TLVWrite as _};
 
     #[test]
     fn error_kinds() {
@@ -256,6 +297,25 @@ mod tests {
         assert_eq!(map_err_established(ErrorCode::Busy.into()).message, BUSY_MESSAGE);
         assert_eq!(map_err_established(ErrorCode::RxTimeout.into()).kind, StackErrorKind::Timeout);
         assert_eq!(map_err_established(ErrorCode::Invalid.into()).message, "Error::Invalid");
+    }
+
+    /// Every status rs-matter has an error of its own for must come back as itself.
+    #[test]
+    fn an_answered_status_survives_the_detour_over_an_error() {
+        for raw in 1..=u8::MAX {
+            let mut buf = [0u8; 8];
+            let mut w = rs_matter::utils::storage::WriteBuf::new(&mut buf);
+            w.u8(&TLVTag::Anonymous, raw).unwrap();
+            let Ok(status) = IMStatusCode::from_tlv(&TLVElement::new(w.as_slice())) else { continue };
+            let code = status.to_error_code().unwrap();
+            let expected = (code != ErrorCode::Failure).then_some(status);
+            assert_eq!(answered_status(code), expected, "{status:?}");
+        }
+        let e = map_err_established(ErrorCode::NeedsTimedInteraction.into());
+        assert_eq!(e.device_status.map(|s| s.status), Some(0xc6));
+        assert_eq!(map_err_established(ErrorCode::RxTimeout.into()).device_status, None);
+        // Before the exchange is open, nothing can have come from the device.
+        assert_eq!(map_err(ErrorCode::Busy.into()).device_status, None);
     }
 
     /// The phase split travels through `with_timeout_mapped`: the caller-chosen

@@ -1536,6 +1536,7 @@ dependencies = [
  "async-trait",
  "base64",
  "chrono",
+ "matter-rs-gen",
  "matter-rs-wire",
  "serde",
  "serde_json",

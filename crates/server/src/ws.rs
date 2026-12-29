@@ -29,6 +29,7 @@ use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
@@ -37,6 +38,7 @@ use axum::response::{IntoResponse, Response};
 use futures_util::{FutureExt, SinkExt};
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
+use tokio::time::{Instant, MissedTickBehavior};
 
 use matter_rs_controller::api::{ConnId, Controller};
 use matter_rs_wire::envelope::{CommandMessage, ErrorResult, EventMessage, SuccessResult};
@@ -69,6 +71,13 @@ pub async fn ws_upgrade(headers: HeaderMap, State(state): State<AppState>, ws: W
     }
     ws.on_upgrade(move |socket| handle_connection(socket, state))
 }
+
+/// How often to ping a client. Without traffic a proxy closes the connection, some of
+/// them after a minute.
+const PING_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How many pings may go unanswered before the client counts as gone.
+const MAX_UNANSWERED_PINGS: u32 = 3;
 
 async fn handle_connection(mut socket: WebSocket, state: AppState) {
     let conn = ConnId(NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed));
@@ -103,10 +112,17 @@ async fn handle_connection(mut socket: WebSocket, state: AppState) {
     let (reply_tx, mut replies) = mpsc::unbounded_channel::<String>();
     let mut commands = Commands::new(state.controller.clone(), conn, reply_tx);
 
+    let mut ping = tokio::time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
+    // After a suspended machine wakes up, one ping is enough.
+    ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut unanswered_pings = 0;
+
     loop {
         tokio::select! {
             msg = socket.recv() => {
                 let Some(Ok(msg)) = msg else { return };
+                // Not only a pong: any message shows that the client is there.
+                unanswered_pings = 0;
                 let Message::Text(text) = msg else { continue };
                 let cmd: CommandMessage = match serde_json::from_str(&text) {
                     Ok(cmd) => cmd,
@@ -165,6 +181,15 @@ async fn handle_connection(mut socket: WebSocket, state: AppState) {
                     // the watch-channel arm below already handles. Silent on purpose.
                     Err(RecvError::Closed) => {}
                 }
+            }
+            _ = ping.tick() => {
+                if unanswered_pings >= MAX_UNANSWERED_PINGS {
+                    tracing::info!(
+                        "closing a connection: no pong or message for {MAX_UNANSWERED_PINGS} keepalive pings");
+                    return;
+                }
+                unanswered_pings += 1;
+                if socket.send(Message::Ping(Default::default())).await.is_err() { return; }
             }
             res = shutdown.changed() => {
                 // A dropped sender (Err) is treated as shutdown too — otherwise
@@ -242,9 +267,11 @@ fn schedule(cmd: &CommandMessage) -> Schedule {
         "start_listening" | "server_info" | "get_nodes" | "get_node" | "diagnostics"
         | "set_wifi_credentials" | "set_thread_dataset" | "remove_wifi_credentials"
         | "remove_thread_dataset" | "get_all_credentials" | "get_fabric_label"
-        | "get_vendor_names" | "get_loglevel" | "set_loglevel" | "import_test_node" => Schedule::Inline,
+        | "get_vendor_names" | "get_loglevel" | "set_loglevel" | "import_test_node"
+        | "parse_onboarding_payload" => Schedule::Inline,
 
-        "device_command" | "read_attribute" | "write_attribute" | "interview_node"
+        "device_command" | "batched_device_commands" | "read_attribute" | "read"
+        | "write_attribute" | "write_atomic_attribute" | "interview_node"
         | "remove_node" | "open_commissioning_window" | "get_matter_fabrics"
         | "remove_matter_fabric" | "set_acl_entry" | "set_node_binding" => {
             match cmd.args.get("node_id").and_then(serde_json::Value::as_u64) {
@@ -354,7 +381,10 @@ async fn execute(controller: &dyn Controller, conn: ConnId, cmd: CommandMessage)
         Ok(Ok(result)) => {
             (serde_json::to_string(&SuccessResult { message_id: cmd.message_id, result }).unwrap(), true)
         }
-        Ok(Err(e)) => (error_frame(cmd.message_id, e.code, e.details), false),
+        Ok(Err(e)) => {
+            let reply = ErrorResult { extra: e.extra, ..ErrorResult::new(cmd.message_id, e.code, e.details) };
+            (serde_json::to_string(&reply).unwrap(), false)
+        }
         Err(_) => {
             tracing::error!("command {} panicked", cmd.command);
             let details = format!("internal error while handling {}", cmd.command);
