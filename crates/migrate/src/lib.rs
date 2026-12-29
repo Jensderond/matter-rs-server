@@ -375,7 +375,39 @@ pub fn run(opts: &Options) -> Result<Report, MigrateError> {
         .create_identity(&identity)
         .map_err(|source| MigrateError::Write { path: server_json, source })?;
     report.wrote = Some(opts.to.clone());
+
+    #[cfg(unix)]
+    if let Err(e) = hand_over(&opts.to) {
+        report.warnings.push(format!(
+            "could not give the files to the owner of {}: {e}. Do that yourself if the server runs as that user",
+            opts.to.display()
+        ));
+    }
     Ok(report)
+}
+
+/// Gives what a run as root wrote to the owner of the directory it is in. A store
+/// is often readable to root only, while the server that gets the new one runs as a
+/// user of its own, and could not open its `server.json`. Does nothing when either
+/// is not the case.
+#[cfg(unix)]
+fn hand_over(to: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, lchown};
+
+    let owner = std::fs::metadata(to)?;
+    let server_json = to.join("server.json");
+    if owner.uid() == 0 || std::fs::metadata(&server_json)?.uid() != 0 {
+        return Ok(());
+    }
+    let nodes = to.join("nodes");
+    let mut paths = vec![to.join("config.json"), to.join("sessions"), nodes.clone(), server_json];
+    for entry in std::fs::read_dir(&nodes)? {
+        paths.push(entry?.path());
+    }
+    for path in paths {
+        lchown(&path, Some(owner.uid()), Some(owner.gid()))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -387,6 +419,36 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let opts = Options { from: d.path().to_path_buf(), to: d.path().to_path_buf(), write: false };
         assert!(matches!(run(&opts), Err(MigrateError::SamePath)));
+    }
+
+    /// Only root can give files away, so as another user this checks nothing but
+    /// that it is harmless.
+    #[cfg(unix)]
+    #[test]
+    fn root_hands_the_files_to_the_owner_of_the_directory() {
+        use std::os::unix::fs::{MetadataExt, chown};
+        let d = tempfile::tempdir().unwrap();
+        let to = d.path();
+        for dir in ["nodes", "sessions"] {
+            std::fs::create_dir(to.join(dir)).unwrap();
+        }
+        let files = ["server.json", "config.json", "nodes/1.json", "nodes", "sessions"];
+        for file in &files[..3] {
+            std::fs::write(to.join(file), "{}").unwrap();
+        }
+        let is_root = std::fs::metadata(to).unwrap().uid() == 0;
+        let expected = if is_root {
+            chown(to, Some(65532), Some(65533)).unwrap();
+            (65532, 65533)
+        } else {
+            let own = std::fs::metadata(to.join("server.json")).unwrap();
+            (own.uid(), own.gid())
+        };
+        hand_over(to).unwrap();
+        for file in files {
+            let m = std::fs::metadata(to.join(file)).unwrap();
+            assert_eq!((m.uid(), m.gid()), expected, "{file}");
+        }
     }
 
     #[test]
