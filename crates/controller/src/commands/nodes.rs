@@ -51,17 +51,14 @@ pub async fn interview_node(c: &MatterController, args: &Map<String, Value>) -> 
     c.ensure_node(node_id)?;
     let attributes = c.stack.interview(node_id).await
         .map_err(|e| stack_err(ServerErrorCode::NodeInterviewFailed, e))?;
-    c.registry.with_entry(node_id, |e| {
-        e.record.attributes = attributes.into_iter().collect();
+    let endpoints = c.registry.with_entry(node_id, |e| {
         e.record.last_interview = format_node_date(std::time::SystemTime::now());
-    });
+        crate::endpoints::replace(&mut e.record.attributes, attributes.into_iter().collect())
+    }).unwrap_or_default();
     if let Some(rec) = c.registry.snapshot_record(node_id) {
         if let Err(e) = c.storage.save_node(&rec) { tracing::error!("persist node {node_id}: {e}"); }
     }
-    if let Some(nd) = c.registry.node_data(node_id) {
-        let _ = c.events.send(matter_rs_wire::envelope::EventMessage {
-            event: "node_updated".into(), data: serde_json::to_value(nd).unwrap() });
-    }
+    crate::endpoints::emit_node_updated(&c.registry, &c.events, node_id, &endpoints);
     Ok(Value::Null)
 }
 

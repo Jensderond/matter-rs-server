@@ -10,6 +10,7 @@ use matter_rs_wire::node::MatterNodeEvent;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
 
+use crate::endpoints::{self, EndpointChanges};
 use crate::lock::lock;
 use crate::registry::Registry;
 use crate::stack_api::{NodeConnState, NodeEventData, StackEvent};
@@ -129,28 +130,37 @@ fn handle_event(
                 tracing::debug!("priming snapshot for unknown node {node_id}, dropping");
                 return;
             }
-            registry.with_entry(node_id, |e| {
-                e.record.attributes = attributes.into_iter().collect();
+            let endpoints = registry.with_entry(node_id, |e| {
                 e.record.last_interview = format_node_date(std::time::SystemTime::now());
-            });
+                endpoints::replace(&mut e.record.attributes, attributes.into_iter().collect())
+            }).unwrap_or_default();
             persist(registry, storage, node_id);
-            emit_node_updated(registry, events, node_id);
+            endpoints::emit_node_updated(registry, events, node_id, &endpoints);
         }
         StackEvent::AttributesChanged { node_id, changes } => {
             if !registry.contains(node_id) {
                 tracing::debug!("attribute change for unknown node {node_id}, dropping");
                 return;
             }
+            let endpoints = registry.with_entry(node_id, |e| {
+                endpoints::merge(&mut e.record.attributes, &changes)
+            }).unwrap_or_default();
             for (path, value) in &changes {
-                registry.with_entry(node_id, |e| {
-                    e.record.attributes.insert(path.clone(), value.clone());
-                });
+                // Clients do not know a new endpoint yet, and have no use for one
+                // that is gone; `node_updated` below covers both.
+                let endpoint = endpoints::endpoint_of(path);
+                if endpoint.is_some_and(|e| endpoints.added.contains(&e) || endpoints.removed.contains(&e)) {
+                    continue;
+                }
                 let _ = events.send(EventMessage {
                     event: "attribute_updated".into(),
                     data: json!([node_id, path, value]),
                 });
             }
             persist(registry, storage, node_id);
+            if !endpoints.is_empty() {
+                endpoints::emit_node_updated(registry, events, node_id, &endpoints);
+            }
         }
         StackEvent::NodeEvent { node_id, event } => {
             if !registry.contains(node_id) {
@@ -190,12 +200,7 @@ fn build_node_event(node_id: u64, event: NodeEventData) -> MatterNodeEvent {
 /// returning `None` then silently skips the emit — fine, there's nothing
 /// left to report.
 fn emit_node_updated(registry: &Registry, events: &broadcast::Sender<EventMessage>, node_id: u64) {
-    if let Some(nd) = registry.node_data(node_id) {
-        let _ = events.send(EventMessage {
-            event: "node_updated".into(),
-            data: serde_json::to_value(&nd).expect("MatterNodeData serializes"),
-        });
-    }
+    endpoints::emit_node_updated(registry, events, node_id, &EndpointChanges::default());
 }
 
 /// Same TOCTOU note as `emit_node_updated`: a concurrent removal between the
@@ -350,6 +355,36 @@ mod tests {
         assert_eq!(ev.event, "attribute_updated");
         assert_eq!(ev.data, json!([7, "1/6/0", true]));
         assert_eq!(r.registry.node_data(7).unwrap().attributes["1/6/0"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn a_bridge_dropping_and_adding_a_device_is_announced_in_order() {
+        let mut r = rig();
+        r.tx.send(StackEvent::PrimingSnapshot { node_id: 7, attributes: [
+            ("0/29/3".to_string(), json!([1, 2])), ("2/6/0".to_string(), json!(true)),
+        ].into() }).unwrap();
+        assert_eq!(next_event(&mut r.events).await.event, "node_updated");
+
+        r.tx.send(StackEvent::AttributesChanged { node_id: 7, changes: vec![
+            ("0/29/3".into(), json!([1, 3])), ("3/6/0".into(), json!(false)),
+        ] }).unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let ev = next_event(&mut r.events).await;
+            if ev.event == "node_updated" {
+                let attrs = ev.data["attributes"].as_object().unwrap();
+                assert!(!attrs.contains_key("2/6/0") && attrs.contains_key("3/6/0"), "{attrs:?}");
+                seen.push((ev.event, serde_json::Value::Null));
+            } else {
+                seen.push((ev.event, ev.data));
+            }
+        }
+        assert_eq!(seen, [
+            ("attribute_updated".to_string(), json!([7, "0/29/3", [1, 3]])),
+            ("endpoint_removed".to_string(), json!({"node_id": 7, "endpoint_id": 2})),
+            ("node_updated".to_string(), serde_json::Value::Null),
+            ("endpoint_added".to_string(), json!({"node_id": 7, "endpoint_id": 3})),
+        ]);
     }
 
     #[tokio::test]
