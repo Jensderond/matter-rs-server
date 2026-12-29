@@ -5,7 +5,7 @@ use clap::Parser;
 
 use matter_rs_controller::stack_api::{Stack, StackEvent};
 use matter_rs_controller::storage::{normalize_fabric_label, Storage};
-use matter_rs_server::{config::Config, http, logging};
+use matter_rs_server::{config::Config, health_check, http, logging};
 use socket2::{Domain, Protocol, Socket, Type};
 
 /// How long the Matter stack gets to establish (or load) the fabric identity
@@ -86,6 +86,16 @@ fn bind_dual_stack(addr: &str) -> std::io::Result<tokio::net::TcpListener> {
 #[tokio::main]
 async fn main() {
     let config = Config::parse();
+    if config.health_check {
+        match health_check::run(&config) {
+            Ok(body) => println!("{body}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let log_control = Arc::new(logging::init(&config));
     config.warn_ignored();
 

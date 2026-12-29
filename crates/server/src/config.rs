@@ -52,6 +52,11 @@ pub struct Config {
     #[arg(long = "default-fabric-label", env = "DEFAULT_FABRIC_LABEL")]
     pub default_fabric_label: Option<String>,
 
+    /// Ask the server that is running on this machine for its health, and exit: 0 if
+    /// it answers, 1 if not. Reads the same address and port options.
+    #[arg(long = "health-check", default_value_t = false)]
+    pub health_check: bool,
+
     // ---- accepted-but-ignored (out of scope in v1; see design spec) ----
     #[arg(long = "bluetooth-adapter", env = "BLUETOOTH_ADAPTER", hide = true)]
     pub bluetooth_adapter: Option<u32>,

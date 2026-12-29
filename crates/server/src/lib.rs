@@ -1,4 +1,5 @@
 pub mod config;
+pub mod health_check;
 pub mod http;
 pub mod logging;
 pub mod origin;

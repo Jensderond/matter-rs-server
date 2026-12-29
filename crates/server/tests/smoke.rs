@@ -51,6 +51,17 @@ async fn binary_serves_health_and_ws_and_stops_on_sigterm() {
         reqwest::get(format!("http://{addr}/health")).await.unwrap().json().await.unwrap();
     assert_eq!(health["node_count"], 0);
 
+    // The same, as a container asks it: healthy here, and not on a dead port.
+    let probe = async |port: &str| {
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_matter-rs-server"))
+            .args(["--health-check", "--port", port])
+            .output().await.unwrap()
+    };
+    let out = probe(addr.rsplit(':').next().unwrap()).await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(), health);
+    assert_eq!(probe("1").await.status.code(), Some(1));
+
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
     use futures_util::StreamExt;
     let first = ws.next().await.unwrap().unwrap();
