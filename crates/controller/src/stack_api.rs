@@ -6,11 +6,36 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use crate::interactions::{
+    BatchRequest, CommandResult, OnboardingPayload, ReadReport, ReadRequest, WriteRequest, WriteStatus,
+};
+
 /// Stack-side failure, mapped to wire error codes by the controller.
 #[derive(Debug, Clone)]
 pub struct StackError {
     pub kind: StackErrorKind,
     pub message: String,
+    /// The Interaction Model status the device answered with, when it did.
+    pub device_status: Option<DeviceStatus>,
+    /// Why commissioning failed, where the stack knows more than `kind` says.
+    pub reason: Option<CommissionFailure>,
+}
+
+/// A status a device answered with: the Interaction Model status code, and the
+/// cluster-specific one if it sent any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceStatus {
+    pub status: u8,
+    pub cluster_status: Option<u8>,
+}
+
+/// The commissioning failures a client can act on; anything else is "other".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommissionFailure {
+    NotDiscovered,
+    PasscodeMismatch,
+    InvalidPayload,
+    Timeout,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +54,17 @@ pub enum StackErrorKind {
 
 impl StackError {
     pub fn new(kind: StackErrorKind, message: impl Into<String>) -> Self {
-        Self { kind, message: message.into() }
+        Self { kind, message: message.into(), device_status: None, reason: None }
+    }
+
+    pub fn with_status(mut self, status: u8, cluster_status: Option<u8>) -> Self {
+        self.device_status = Some(DeviceStatus { status, cluster_status });
+        self
+    }
+
+    pub fn with_reason(mut self, reason: CommissionFailure) -> Self {
+        self.reason = Some(reason);
+        self
     }
 }
 
@@ -74,9 +109,10 @@ pub enum PaseTarget {
     Code { code: String },
     /// commission_on_network: browse mDNS with this filter.
     OnNetwork { passcode: u32, long_discriminator: Option<u16>,
-                short_discriminator: Option<u8>, vendor_id: Option<u16> },
+                short_discriminator: Option<u8>, vendor_id: Option<u16>, device_type: Option<u32> },
     /// Direct address (commission_on_network with ip_addr).
-    Address { passcode: u32, addr: String /* "ip:port" */ },
+    /// `otherwise` is how to find the device when it does not answer there.
+    Address { passcode: u32, addr: String /* "ip:port" */, otherwise: Box<PaseTarget> },
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +121,9 @@ pub struct CommissionRequest {
     pub node_id: u64,
     pub target: PaseTarget,
     pub fabric_label: String,
+    /// The time to find the device and to set up the first session with it, or the
+    /// stack's own limits.
+    pub discovery_timeout: Option<std::time::Duration>,
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +139,10 @@ pub struct WindowInfo {
     pub setup_pin_code: u32,
     pub setup_manual_code: String,
     pub setup_qr_code: String,
+    pub discriminator: u16,
+    /// The device's own ids, 0 when it did not tell.
+    pub vendor_id: u16,
+    pub product_id: u16,
 }
 
 #[derive(Debug, Clone)]
@@ -152,6 +195,15 @@ pub trait Stack: Send + Sync + 'static {
     /// Known/live addresses for the node ("ip" or "ip%iface", no port).
     async fn node_addresses(&self, node_id: u64) -> Result<Vec<String>, StackError>;
     async fn browse_commissionable(&self, timeout_ms: u32) -> Result<Vec<DiscoveredDevice>, StackError>;
+    /// Decode a pairing code as commissioning reads it, without contacting any device.
+    fn parse_onboarding_payload(&self, code: &str) -> Result<OnboardingPayload, StackError>;
+    /// Read attributes and events in one request, exactly as asked.
+    async fn read(&self, req: ReadRequest) -> Result<ReadReport, StackError>;
+    /// Write one attribute, on every endpoint that has it if none is named. One status
+    /// per endpoint: the first failure on it, if any.
+    async fn write(&self, req: WriteRequest) -> Result<Vec<WriteStatus>, StackError>;
+    /// Send several commands in one request; the results are in the order of the commands.
+    async fn invoke_batch(&self, req: BatchRequest) -> Result<Vec<CommandResult>, StackError>;
     /// Stop supervisors, flush persistence, join the stack thread.
     async fn shutdown(&self);
 }
@@ -161,6 +213,7 @@ pub trait Stack: Send + Sync + 'static {
 /// this crate and smoke tests in `server` use it.
 pub mod fake {
     use super::*;
+    use std::collections::VecDeque;
     use std::sync::Mutex;
 
     type AttributeValues = Vec<(String, Value)>;
@@ -170,6 +223,8 @@ pub mod fake {
         pub calls: Mutex<Vec<String>>,
         pub read_response: Mutex<Option<Result<AttributeValues, StackError>>>,
         pub invoke_response: Mutex<Option<Result<Value, StackError>>>,
+        /// Answers for `invoke`, in order, before `invoke_response`.
+        pub invoke_responses: Mutex<VecDeque<Result<Value, StackError>>>,
         pub write_response: Mutex<Option<Result<u8, StackError>>>,
         pub commission_response: Mutex<Option<Result<CommissionOutcome, StackError>>>,
         pub interview_response: Mutex<Option<Result<BTreeMap<String, Value>, StackError>>>,
@@ -179,6 +234,12 @@ pub mod fake {
         pub browse_response: Mutex<Option<Result<Vec<DiscoveredDevice>, StackError>>>,
         pub label_response: Mutex<Option<Result<(), StackError>>>,
         pub remove_fabric_response: Mutex<Option<Result<(), StackError>>>,
+        pub payload_response: Mutex<Option<Result<OnboardingPayload, StackError>>>,
+        pub report_response: Mutex<Option<Result<ReadReport, StackError>>>,
+        /// Answers for `write`, in order; success on the named endpoint once empty.
+        pub write_responses: Mutex<VecDeque<Result<Vec<WriteStatus>, StackError>>>,
+        /// Answers for `invoke_batch`, in order.
+        pub batch_responses: Mutex<VecDeque<Result<Vec<CommandResult>, StackError>>>,
     }
 
     impl FakeStack {
@@ -194,11 +255,12 @@ pub mod fake {
         async fn commission(&self, req: CommissionRequest) -> Result<CommissionOutcome, StackError> {
             let target_desc = match &req.target {
                 PaseTarget::Code { code } => format!("code={code}"),
-                PaseTarget::OnNetwork { passcode, long_discriminator, short_discriminator, vendor_id } =>
-                    format!("onnetwork passcode={passcode} long={long_discriminator:?} short={short_discriminator:?} vendor={vendor_id:?}"),
-                PaseTarget::Address { passcode, addr } => format!("address passcode={passcode} addr={addr}"),
+                PaseTarget::OnNetwork { passcode, long_discriminator, short_discriminator, vendor_id, device_type } =>
+                    format!("onnetwork passcode={passcode} long={long_discriminator:?} short={short_discriminator:?} vendor={vendor_id:?} type={device_type:?}"),
+                PaseTarget::Address { passcode, addr, .. } => format!("address passcode={passcode} addr={addr}"),
             };
-            self.log(format!("commission node_id={} {target_desc}", req.node_id));
+            let budget = req.discovery_timeout.map_or(String::new(), |t| format!(" within={t:?}"));
+            self.log(format!("commission node_id={}{budget} {target_desc}", req.node_id));
             self.commission_response.lock().unwrap().take().unwrap_or_else(|| Err(sdk_err()))
         }
         async fn read_attributes(&self, node_id: u64, paths: Vec<AttributePathSpec>, fabric_filtered: bool)
@@ -212,8 +274,10 @@ pub mod fake {
             self.write_response.lock().unwrap().take().unwrap_or(Ok(0))
         }
         async fn invoke(&self, node_id: u64, endpoint: u16, cluster: u32, command_name: String,
-                        _payload: Value, timed_ms: Option<u16>) -> Result<Value, StackError> {
+                        payload: Value, timed_ms: Option<u16>) -> Result<Value, StackError> {
             self.log(format!("invoke node={node_id} {endpoint}/{cluster} {command_name} timed={timed_ms:?}"));
+            if payload != serde_json::json!({}) { self.log(format!("payload {payload}")); }
+            if let Some(response) = self.invoke_responses.lock().unwrap().pop_front() { return response; }
             self.invoke_response.lock().unwrap().take().unwrap_or(Ok(Value::Null))
         }
         async fn interview(&self, node_id: u64) -> Result<BTreeMap<String, Value>, StackError> {
@@ -246,6 +310,25 @@ pub mod fake {
         async fn browse_commissionable(&self, timeout_ms: u32) -> Result<Vec<DiscoveredDevice>, StackError> {
             self.log(format!("browse {timeout_ms}"));
             self.browse_response.lock().unwrap().take().unwrap_or_else(|| Ok(vec![]))
+        }
+        fn parse_onboarding_payload(&self, code: &str) -> Result<OnboardingPayload, StackError> {
+            self.log(format!("parse {code}"));
+            self.payload_response.lock().unwrap().take().unwrap_or_else(|| Err(sdk_err()))
+        }
+        async fn read(&self, req: ReadRequest) -> Result<ReadReport, StackError> {
+            self.log(format!("{req:?}"));
+            self.report_response.lock().unwrap().take().unwrap_or_else(|| Err(sdk_err()))
+        }
+        async fn write(&self, req: WriteRequest) -> Result<Vec<WriteStatus>, StackError> {
+            self.log(format!("{req:?}"));
+            self.write_responses.lock().unwrap().pop_front().unwrap_or_else(|| {
+                let status = DeviceStatus { status: 0, cluster_status: None };
+                Ok(req.endpoint.into_iter().map(|endpoint| WriteStatus { endpoint, status }).collect())
+            })
+        }
+        async fn invoke_batch(&self, req: BatchRequest) -> Result<Vec<CommandResult>, StackError> {
+            self.log(format!("{req:?}"));
+            self.batch_responses.lock().unwrap().pop_front().unwrap_or_else(|| Err(sdk_err()))
         }
         async fn shutdown(&self) { self.log("shutdown".into()); }
     }

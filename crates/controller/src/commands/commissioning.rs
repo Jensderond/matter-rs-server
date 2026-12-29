@@ -3,6 +3,7 @@
 //! mDNS discovery of commissionable devices.
 
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
@@ -13,35 +14,68 @@ use crate::addr::split_ip_port;
 use crate::api::CommandError;
 use crate::commands::{err, invalid, narrow, opt_str, opt_u64, opt_u64_strict, require_u64, stack_err};
 use crate::real::MatterController;
-use crate::stack_api::{CommissionRequest, PaseTarget};
+use crate::stack_api::{CommissionFailure, CommissionRequest, PaseTarget, StackError, StackErrorKind};
 use crate::storage::{allocate_node_id, format_node_date, NodeRecord};
 
 /// A failed commission or its follow-up interview, as the client sees it.
 ///
-/// Routed through `stack_err` rather than pinned to `NodeCommissionFailed` (1):
-/// `ops::commission` deliberately classifies a mistyped pairing code and an
-/// unparseable `ip_addr` as `InvalidArguments`, and flattening every kind to 1
-/// threw that away — while an *empty* `code` in the same command already answers
-/// 8 (`commission_with_code` below). So: `InvalidArguments -> 8`,
-/// `NodeUnreachable -> 4`, everything else -> 1. The `"Commission failed: "`
-/// prefix is kept on every kind, because that is the string HA surfaces.
-///
-/// UNVERIFIED against the Node server: `matterjs-server` is not checked out on
-/// this machine, so which code *it* answers for a malformed pairing code is
-/// unknown, and this choice is made on internal consistency alone. If you have
-/// the Node source, check `commission_with_code`'s error path there before
-/// "fixing" this either way.
-fn commission_failed(e: crate::stack_api::StackError) -> CommandError {
-    let mut mapped = stack_err(ServerErrorCode::NodeCommissionFailed, e);
-    mapped.details = format!("Commission failed: {}", mapped.details);
-    mapped
+/// The codes and reasons are those of matterjs-server (`commissionFailureOf`): a
+/// code or argument that is no good is 8, any other failure is 1, also when no
+/// device was found, and the `reason` tells those apart. The two messages that say
+/// what to do about it stand on their own, the others get a prefix, because that is
+/// the string HA surfaces.
+pub fn commission_failed(e: StackError) -> CommandError {
+    let code = match e.kind {
+        StackErrorKind::InvalidArguments => ServerErrorCode::InvalidArguments,
+        _ => ServerErrorCode::NodeCommissionFailed,
+    };
+    let reason = match e.reason {
+        Some(CommissionFailure::NotDiscovered) => "not-discovered",
+        Some(CommissionFailure::PasscodeMismatch) => "passcode-mismatch",
+        Some(CommissionFailure::InvalidPayload) => "invalid-payload",
+        Some(CommissionFailure::Timeout) => "timeout",
+        None if e.kind == StackErrorKind::Timeout => "timeout",
+        None => "other",
+    };
+    let details = match e.reason {
+        Some(CommissionFailure::PasscodeMismatch | CommissionFailure::InvalidPayload) => e.message,
+        _ => format!("Commission failed: {}", e.message),
+    };
+    let mut failed = err(code, details);
+    // Arguments other than the code carry no reason.
+    if code == ServerErrorCode::NodeCommissionFailed || e.reason.is_some() {
+        failed.extra.reason = Some(reason);
+    }
+    failed
+}
+
+/// The longest `discovery_timeout_s`, 48 hours: what an extended discovery takes at most.
+const MAX_DISCOVERY_TIMEOUT_S: f64 = 172_800.0;
+
+fn discovery_timeout(args: &Map<String, Value>) -> Result<Option<Duration>, CommandError> {
+    let stated = match args.get("discovery_timeout_s") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(stated) => stated,
+    };
+    stated.as_f64()
+        .filter(|s| *s > 0.0 && *s <= MAX_DISCOVERY_TIMEOUT_S)
+        .map(|s| Some(Duration::from_secs_f64(s)))
+        .ok_or_else(|| {
+            let stated = stated.as_str().map_or_else(|| stated.to_string(), String::from);
+            invalid(format!("discovery_timeout_s must be a number of seconds above 0 and at most \
+                             {MAX_DISCOVERY_TIMEOUT_S}, got {stated}"))
+        })
 }
 
 /// Shared commission -> interview -> persist -> supervise flow, used by both
 /// `commission_with_code` and `commission_on_network`. Holds `alloc_lock` for
 /// the whole flow: it serializes node-id allocation the same way Node's
 /// mutex does, and PASE commissioning serializes upstream anyway.
-async fn do_commission(c: &MatterController, target: PaseTarget) -> Result<Value, CommandError> {
+async fn do_commission(
+    c: &MatterController,
+    target: PaseTarget,
+    discovery_timeout: Option<Duration>,
+) -> Result<Value, CommandError> {
     let _guard = c.alloc_lock.lock().await;
 
     // Allocate + persist the node id BEFORE commissioning. `update_config`
@@ -57,7 +91,7 @@ async fn do_commission(c: &MatterController, target: PaseTarget) -> Result<Value
     }).await;
     let fabric_label = c.config_snapshot().fabric_label;
 
-    let req = CommissionRequest { node_id, target, fabric_label };
+    let req = CommissionRequest { node_id, target, fabric_label, discovery_timeout };
     let outcome = c.stack.commission(req).await.map_err(commission_failed)?;
 
     let attributes = match c.stack.interview(node_id).await {
@@ -107,12 +141,13 @@ async fn do_commission(c: &MatterController, target: PaseTarget) -> Result<Value
 }
 
 pub async fn commission_with_code(c: &MatterController, args: &Map<String, Value>) -> Result<Value, CommandError> {
+    let timeout = discovery_timeout(args)?;
     let code = opt_str(args, "code").unwrap_or("");
     if code.is_empty() {
         return Err(invalid("No pairing code provided"));
     }
     // `network_only` is accepted-and-ignored: we have no BLE, always on-network.
-    do_commission(c, PaseTarget::Code { code: code.to_string() }).await
+    do_commission(c, PaseTarget::Code { code: code.to_string() }, timeout).await
 }
 
 /// Where to commission for a client-supplied `ip_addr`, or `None` to discover the
@@ -136,13 +171,14 @@ pub async fn commission_on_network(c: &MatterController, args: &Map<String, Valu
         opt_u64(args, "setup_pin_code").ok_or_else(|| invalid("No passcode provided"))?,
         "setup_pin_code",
     )?;
+    let timeout = discovery_timeout(args)?;
     let filter_type = opt_u64(args, "filter_type");
     let filter = opt_u64(args, "filter");
 
     // Each filter is narrowed to the width mDNS actually advertises it in, so an
     // out-of-range value is rejected instead of silently discovering a different
     // device (`filter: 256` as a short discriminator used to mean 0).
-    let (mut short_discriminator, mut long_discriminator, mut vendor_id) = (None, None, None);
+    let (mut short_discriminator, mut long_discriminator, mut vendor_id, mut device_type) = (None, None, None, None);
     match filter_type {
         Some(1) => {
             let f = filter.ok_or_else(|| invalid("filter required for filter_type 1 (short discriminator)"))?;
@@ -156,14 +192,20 @@ pub async fn commission_on_network(c: &MatterController, args: &Map<String, Valu
             let f = filter.ok_or_else(|| invalid("filter required for filter_type 3 (vendor ID)"))?;
             vendor_id = Some(narrow::<u16>(f, "filter (vendor ID)")?);
         }
+        Some(4) => {
+            let f = filter.ok_or_else(|| invalid("filter required for filter_type 4 (device type)"))?;
+            device_type = Some(narrow::<u32>(f, "filter (device type)")?);
+        }
         _ => {}
     }
 
+    let on_network =
+        PaseTarget::OnNetwork { passcode, long_discriminator, short_discriminator, vendor_id, device_type };
     let target = match opt_str(args, "ip_addr").map(commissionee_addr).transpose()?.flatten() {
-        Some(addr) => PaseTarget::Address { passcode, addr: addr.to_string() },
-        None => PaseTarget::OnNetwork { passcode, long_discriminator, short_discriminator, vendor_id },
+        Some(addr) => PaseTarget::Address { passcode, addr: addr.to_string(), otherwise: Box::new(on_network) },
+        None => on_network,
     };
-    do_commission(c, target).await
+    do_commission(c, target, timeout).await
 }
 
 pub async fn open_commissioning_window(c: &MatterController, args: &Map<String, Value>) -> Result<Value, CommandError> {
@@ -181,6 +223,10 @@ pub async fn open_commissioning_window(c: &MatterController, args: &Map<String, 
         "setup_pin_code": info.setup_pin_code,
         "setup_manual_code": info.setup_manual_code,
         "setup_qr_code": info.setup_qr_code,
+        "discriminator": info.discriminator,
+        "vendor_id": info.vendor_id,
+        "product_id": info.product_id,
+        "commissioning_timeout": timeout,
     }))
 }
 
@@ -296,27 +342,53 @@ mod tests {
         assert!(e.details.contains("busy"));
     }
 
-    /// Important-3 regression: `ops::commission` classifies a mistyped pairing
-    /// code and an unparseable `ip_addr` as `InvalidArguments`, and `do_commission`
-    /// used to flatten every kind to 1 — two lines away from an *empty* code
-    /// answering 8. The classification now survives, with 1 still the default.
-    #[tokio::test]
-    async fn commission_failure_keeps_the_stacks_error_classification() {
-        use crate::stack_api::{StackError, StackErrorKind};
-        for (kind, expected) in [
-            (StackErrorKind::InvalidArguments, 8),
-            (StackErrorKind::NodeUnreachable, 4),
-            (StackErrorKind::Timeout, 1),
-            (StackErrorKind::Sdk, 1),
-            (StackErrorKind::Busy, 1),
+    /// The code and `reason` a client gets for each way commissioning can fail.
+    #[test]
+    fn a_failed_commission_says_why() {
+        use crate::stack_api::{CommissionFailure::{InvalidPayload, NotDiscovered, PasscodeMismatch}, StackError, StackErrorKind::*};
+        let prefixed = "Commission failed: nope";
+        for (kind, reason, code, expected, details) in [
+            (NodeUnreachable, Some(NotDiscovered), 1, Some("not-discovered"), prefixed),
+            (Sdk, Some(PasscodeMismatch), 1, Some("passcode-mismatch"), "nope"),
+            (InvalidArguments, Some(InvalidPayload), 8, Some("invalid-payload"), "nope"),
+            (InvalidArguments, None, 8, None, prefixed),
+            (Timeout, None, 1, Some("timeout"), prefixed),
+            // The device was there: only its new operational address was not.
+            (NodeUnreachable, None, 1, Some("other"), prefixed),
+            (Sdk, None, 1, Some("other"), prefixed),
+            (Busy, None, 1, Some("other"), prefixed),
         ] {
+            let e = StackError { reason, ..StackError::new(kind, "nope") };
+            let e = super::commission_failed(e);
+            assert_eq!((e.code.code(), e.extra.reason, e.details.as_str()), (code, expected, details), "for {kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_timeout_reaches_the_stack_or_is_refused() {
+        for (command, args) in [
+            ("commission_with_code", json!({"code": "MT:TEST"})),
+            ("commission_on_network", json!({"setup_pin_code": 20202021})),
+        ] {
+            let with = |timeout: serde_json::Value| {
+                let mut args = args.clone();
+                args["discovery_timeout_s"] = timeout;
+                args
+            };
             let r = rig();
-            *r.stack.commission_response.lock().unwrap() =
-                Some(Err(StackError::new(kind, "nope")));
-            let e = call(&r, "commission_with_code", json!({"code": "MT:BAD"})).await.unwrap_err();
-            assert_eq!(e.code.code(), expected, "for {kind:?}");
-            // The prefix HA surfaces is kept on every kind.
-            assert_eq!(e.details, "Commission failed: nope", "for {kind:?}");
+            for (bad, shown) in [(json!(0), "0"), (json!(-1), "-1"), (json!(172_801), "172801"), (json!("5"), "5")] {
+                let e = call(&r, command, with(bad)).await.unwrap_err();
+                assert_eq!(e.code.code(), 8);
+                assert_eq!(e.details, format!(
+                    "discovery_timeout_s must be a number of seconds above 0 and at most 172800, got {shown}"));
+            }
+            assert!(!r.stack.calls().iter().any(|c| c.starts_with("commission")));
+            for (good, expected) in [(json!(2.5), "within=2.5s "), (json!(172_800), "within=172800s "), (json!(null), "node_id=3 ")] {
+                let _ = call(&r, command, with(good)).await;
+                let calls = r.stack.calls();
+                let last = calls.iter().rfind(|c| c.starts_with("commission")).unwrap();
+                assert!(last.contains(expected), "{last}");
+            }
         }
     }
 
@@ -419,6 +491,10 @@ mod tests {
         let r = rig();
         let e = call(&r, "commission_on_network", json!({"setup_pin_code": 20202021, "filter_type": 2})).await.unwrap_err();
         assert_eq!(e.details, "filter required for filter_type 2 (long discriminator)");
+        let e = call(&r, "commission_on_network", json!({"setup_pin_code": 20202021, "filter_type": 4})).await.unwrap_err();
+        assert_eq!(e.details, "filter required for filter_type 4 (device type)");
+        let _ = call(&r, "commission_on_network", json!({"setup_pin_code": 20202021, "filter_type": 4, "filter": 257})).await;
+        assert!(r.stack.calls().iter().any(|c| c.contains("type=Some(257)")));
         let e = call(&r, "commission_on_network", json!({})).await.unwrap_err();
         assert_eq!(e.details, "No passcode provided");
     }
@@ -428,9 +504,10 @@ mod tests {
         let r = rig_with_nodes(vec![node_record(5)]);
         *r.stack.window_response.lock().unwrap() = Some(Ok(WindowInfo {
             setup_pin_code: 12345678, setup_manual_code: "36296231493".into(),
-            setup_qr_code: "MT:ABC".into() }));
+            setup_qr_code: "MT:ABC".into(), discriminator: 2047, vendor_id: 0xfff1, product_id: 0x8001 }));
         let v = call(&r, "open_commissioning_window", json!({"node_id": 5})).await.unwrap();
-        assert_eq!(v, json!({"setup_pin_code": 12345678, "setup_manual_code": "36296231493", "setup_qr_code": "MT:ABC"}));
+        assert_eq!(v, json!({"setup_pin_code": 12345678, "setup_manual_code": "36296231493", "setup_qr_code": "MT:ABC",
+            "discriminator": 2047, "vendor_id": 65521, "product_id": 32769, "commissioning_timeout": 300}));
         assert!(r.stack.calls().iter().any(|c| c == "ocw node=5 timeout=300"));
     }
 
@@ -448,7 +525,8 @@ mod tests {
             assert_eq!(e.details, format!("invalid value for timeout: {bad}"));
         }
         *r.stack.window_response.lock().unwrap() = Some(Ok(WindowInfo {
-            setup_pin_code: 1, setup_manual_code: "m".into(), setup_qr_code: "q".into() }));
+            setup_pin_code: 1, setup_manual_code: "m".into(), setup_qr_code: "q".into(),
+            discriminator: 0, vendor_id: 0, product_id: 0 }));
         call(&r, "open_commissioning_window", json!({"node_id": 5, "timeout": null}))
             .await
             .unwrap();

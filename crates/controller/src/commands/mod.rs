@@ -54,6 +54,18 @@ pub fn require_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a st
     opt_str(args, key).ok_or_else(|| invalid(format!("missing or invalid required argument: {key}")))
 }
 
+/// [`stack_err`] for a command the client sent to the device itself: the error also
+/// carries the status the device answered with. Not for what this server does on its
+/// own behalf, such as opening a commissioning window, where the client has no
+/// command to match that status with.
+pub fn device_err(default_code: ServerErrorCode, e: crate::stack_api::StackError) -> CommandError {
+    let status = e.device_status;
+    let mut error = stack_err(default_code, e);
+    error.extra.status = status.map(|s| s.status);
+    error.extra.cluster_status = status.and_then(|s| s.cluster_status);
+    error
+}
+
 /// StackError -> wire error. `default_code` lets commissioning map to 1, interview to 2, etc.
 pub fn stack_err(default_code: ServerErrorCode, e: crate::stack_api::StackError) -> CommandError {
     use crate::stack_api::StackErrorKind::*;

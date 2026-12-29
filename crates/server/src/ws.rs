@@ -224,7 +224,8 @@ fn schedule(cmd: &CommandMessage) -> Schedule {
         | "remove_thread_dataset" | "get_all_credentials" | "get_fabric_label"
         | "get_vendor_names" | "get_loglevel" | "set_loglevel" => Schedule::Inline,
 
-        "device_command" | "read_attribute" | "write_attribute" | "interview_node"
+        "device_command" | "read_attribute"
+        | "write_attribute" | "interview_node"
         | "remove_node" | "open_commissioning_window" | "get_matter_fabrics"
         | "remove_matter_fabric" | "set_acl_entry" | "set_node_binding" => {
             match cmd.args.get("node_id").and_then(serde_json::Value::as_u64) {
@@ -334,7 +335,10 @@ async fn execute(controller: &dyn Controller, conn: ConnId, cmd: CommandMessage)
         Ok(Ok(result)) => {
             (serde_json::to_string(&SuccessResult { message_id: cmd.message_id, result }).unwrap(), true)
         }
-        Ok(Err(e)) => (error_frame(cmd.message_id, e.code, e.details), false),
+        Ok(Err(e)) => {
+            let reply = ErrorResult { extra: e.extra, ..ErrorResult::new(cmd.message_id, e.code, e.details) };
+            (serde_json::to_string(&reply).unwrap(), false)
+        }
         Err(_) => {
             tracing::error!("command {} panicked", cmd.command);
             let details = format!("internal error while handling {}", cmd.command);

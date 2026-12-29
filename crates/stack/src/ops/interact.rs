@@ -16,7 +16,7 @@ use matter_rs_gen::{Cluster, Cmd};
 use rs_matter::crypto::Crypto;
 use rs_matter::error::{Error, ErrorCode};
 use rs_matter::im::{
-    AttrDataTag, AttrPath, CmdDataTag, CmdResp, GenericPath, IMStatusCode, ImClient, Status,
+    AttrPath, CmdDataTag, CmdResp, GenericPath, IMStatusCode, ImClient, Status,
     TxOutcome,
 };
 use rs_matter::sc::ExchangeInitiator as _;
@@ -30,7 +30,7 @@ use crate::ctx::{
     INTERVIEW_TIMEOUT_SECS,
 };
 use crate::reports::AttrAccumulator;
-use crate::tlv_json::{self, TypeHint};
+use crate::tlv_json;
 
 /// Devices reject spec-timed commands sent untimed, and the WS API has no way to
 /// ask for a budget, so timed commands get one by default. Node uses the same
@@ -42,7 +42,7 @@ const DEFAULT_TIMED_MS: u16 = 10_000;
 /// A caller-supplied `Some(0)` is dropped: zero milliseconds has already expired
 /// by the time the device parses the TimedRequest, so honouring it would send a
 /// request guaranteed to fail while claiming to be timed.
-fn normalize_timed(timed_ms: Option<u16>, cmd: &Cmd) -> Option<u16> {
+pub(super) fn normalize_timed(timed_ms: Option<u16>, cmd: &Cmd) -> Option<u16> {
     timed_ms
         .filter(|ms| *ms > 0)
         .or(if cmd.is_timed { Some(DEFAULT_TIMED_MS) } else { None })
@@ -53,11 +53,11 @@ fn normalize_timed(timed_ms: Option<u16>, cmd: &Cmd) -> Option<u16> {
 /// after it, the same code is the device's IM status (see
 /// `ctx::map_err_established`). The `Cell` is set by the op's future the moment
 /// `initiate` returns Ok and read by the mapper after that future settles.
-fn phase_mapper(established: &core::cell::Cell<bool>) -> impl FnOnce(Error) -> StackError + '_ {
+pub(super) fn phase_mapper(established: &core::cell::Cell<bool>) -> impl FnOnce(Error) -> StackError + '_ {
     |e| if established.get() { map_err_established(e) } else { map_err(e) }
 }
 
-fn to_attr_path(p: &AttributePathSpec) -> AttrPath {
+pub(super) fn to_attr_path(p: &AttributePathSpec) -> AttrPath {
     // An all-`None` spec is the wildcard the interview relies on: `AttrPath`
     // encodes as an empty TLV list, which the spec reads as "every attribute on
     // every cluster on every endpoint".
@@ -83,7 +83,7 @@ fn to_attr_path(p: &AttributePathSpec) -> AttrPath {
 /// `NoSpace` from inside the exchange, classified `Sdk`. Deliberately not
 /// tightened: subtracting a guessed wrapper size would reject payloads the
 /// transport would have accepted, which is the worse failure.
-fn encode_anonymous<F>(f: F) -> Result<Vec<u8>, Error>
+pub(super) fn encode_anonymous<F>(f: F) -> Result<Vec<u8>, Error>
 where
     F: FnOnce(&mut WriteBuf<'_>) -> Result<(), Error>,
 {
@@ -174,93 +174,6 @@ pub(crate) async fn interview<C: Crypto>(
     read_attributes_inner(ctx, node_id, &all, true, INTERVIEW_TIMEOUT_SECS)
         .await
         .map(|v| v.into_iter().collect())
-}
-
-pub(crate) async fn write_attribute<C: Crypto>(
-    ctx: &StackCtx<C>,
-    node_id: u64,
-    endpoint: u16,
-    cluster: u32,
-    attribute: u32,
-    value: &Value,
-) -> Result<u8, StackError> {
-    let meta = matter_rs_gen::cluster(cluster);
-    // `TypeHint` requires `cluster` whenever `ty` names a struct; `meta` is the
-    // cluster the attribute was just looked up on, so it always resolves.
-    let hint = meta
-        .and_then(|cl| cl.attr(attribute))
-        .map(|a| TypeHint { ty: a.ty, is_list: a.is_list, cluster: meta });
-
-    let encoded = encode_anonymous(|w| tlv_json::write_json(w, &TLVTag::Anonymous, value, hint))
-        .map_err(|e| {
-            StackError::new(
-                StackErrorKind::InvalidArguments,
-                format!("Invalid value for attribute {endpoint}/{cluster}/{attribute}: Error::{e}"),
-            )
-        })?;
-
-    let established = core::cell::Cell::new(false);
-    with_timeout_mapped(IM_TIMEOUT_SECS, async {
-        let exchange = Exchange::initiate(ctx.matter, &ctx.crypto, ctx.fab_idx, node_id).await?;
-        established.set(true);
-        let mut sender = exchange.write_sender(None).await?;
-
-        let handle = loop {
-            match sender.tx().await? {
-                TxOutcome::BuildRequest(builder) => {
-                    let entry = builder
-                        .write_requests()?
-                        .push()?
-                        .path(endpoint, cluster, attribute)?
-                        .data(|w| {
-                            Ok(TLVElement::new(&encoded)
-                                .to_tlv(&TLVTag::Context(AttrDataTag::Data as u8), w)?)
-                        })?
-                        .end()?;
-                    sender = entry.end()?.end()?;
-                }
-                TxOutcome::GotResponse(h) => break h,
-            }
-        };
-
-        let resp = handle.response()?;
-        // Only statuses for the path we actually wrote count. A device may echo a
-        // stale or expanded path, and treating one of those as ours would report
-        // an unrelated success. Same matching as rs-matter's own
-        // `WriteResp::statuses` (`im/encoding/attr/write.rs:143`), plus the
-        // endpoint — see the report for why the raw code is kept instead.
-        let mut ours: Option<u8> = None;
-        for s in resp.write_responses.iter() {
-            let s = s?;
-            if s.path.endpoint != Some(endpoint)
-                || s.path.cluster != Some(cluster)
-                || s.path.attr != Some(attribute)
-            {
-                tracing::debug!("write: ignoring status for unrelated path {:?}", s.path);
-                continue;
-            }
-            let code = s.status.status as u8;
-            // A list write can be answered per element; the first failure is the
-            // useful one, and a later success must not mask it.
-            if code != 0 {
-                ours = Some(code);
-                break;
-            }
-            ours = Some(0);
-        }
-
-        // No status at all is not success: an empty `WriteResponses` array, or one
-        // that never mentions our path, means we have no idea what the device did.
-        Ok(ours.ok_or_else(|| {
-            StackError::new(
-                StackErrorKind::Sdk,
-                format!(
-                    "device returned no write status for {endpoint}/{cluster}/{attribute}"
-                ),
-            )
-        }))
-    }, phase_mapper(&established))
-    .await?
 }
 
 pub(crate) async fn invoke<C: Crypto>(
@@ -383,7 +296,7 @@ pub(crate) async fn invoke<C: Crypto>(
 ///
 /// Commands with no request struct still take an empty args struct: rs-matter
 /// and the C++ SDK both require the `CommandFields` element to be present.
-fn encode_command_args(
+pub(super) fn encode_command_args(
     meta: &'static Cluster,
     cmd: &Cmd,
     payload: &Value,
@@ -429,11 +342,13 @@ fn command_failed(command_name: &str, status: &Status) -> StackError {
         message.push_str(&format!(", cluster status 0x{cluster_status:02x}"));
     }
     StackError::new(kind, message)
+        .with_status(status.status as u8, status.cluster_status.map(|s| s.get()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use matter_rs_controller::stack_api::DeviceStatus;
     use rs_matter::tlv::FromTLV as _;
     use serde_json::json;
 
@@ -568,6 +483,7 @@ mod tests {
             "Command \"openCommissioningWindow\" failed with IM status Failure (0x01), \
              cluster status 0x02"
         );
+        assert_eq!(e.device_status, Some(DeviceStatus { status: 1, cluster_status: Some(2) }));
     }
 
     #[test]

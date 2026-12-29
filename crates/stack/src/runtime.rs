@@ -26,6 +26,9 @@ use std::rc::Rc;
 use embassy_futures::select::{select, select4};
 use embassy_time::Duration;
 
+use matter_rs_controller::interactions::{
+    BatchRequest, CommandResult, ReadReport, ReadRequest, WriteRequest, WriteStatus,
+};
 use matter_rs_controller::stack_api::{
     CommissionOutcome, CommissionRequest, DeviceFabric, DiscoveredDevice, StackError, StackEvent,
     WindowInfo,
@@ -75,13 +78,17 @@ pub(crate) enum StackRequest {
         fabric_filtered: bool,
         reply: Reply<Vec<(String, Value)>>,
     },
+    ReadReport {
+        req: ReadRequest,
+        reply: Reply<ReadReport>,
+    },
     Write {
-        node_id: u64,
-        endpoint: u16,
-        cluster: u32,
-        attribute: u32,
-        value: Value,
-        reply: Reply<u8>,
+        req: WriteRequest,
+        reply: Reply<Vec<WriteStatus>>,
+    },
+    InvokeBatch {
+        req: BatchRequest,
+        reply: Reply<Vec<CommandResult>>,
     },
     Invoke {
         node_id: u64,
@@ -520,11 +527,14 @@ async fn handle_request<C: Crypto>(ctx: Rc<StackCtx<C>>, req: StackRequest) {
             let r = ops::interact::read_attributes(&ctx, node_id, &paths, fabric_filtered).await;
             let _ = reply.send(r);
         }
-        StackRequest::Write { node_id, endpoint, cluster, attribute, value, reply } => {
-            let r =
-                ops::interact::write_attribute(&ctx, node_id, endpoint, cluster, attribute, &value)
-                    .await;
-            let _ = reply.send(r);
+        StackRequest::ReadReport { req, reply } => {
+            let _ = reply.send(ops::raw::read(&ctx, &req).await);
+        }
+        StackRequest::Write { req, reply } => {
+            let _ = reply.send(ops::raw::write(&ctx, &req).await);
+        }
+        StackRequest::InvokeBatch { req, reply } => {
+            let _ = reply.send(ops::raw::invoke_batch(&ctx, &req).await);
         }
         StackRequest::Invoke {
             node_id,

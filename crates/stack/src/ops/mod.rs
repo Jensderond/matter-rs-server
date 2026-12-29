@@ -6,6 +6,8 @@ mod commissioner;
 pub(crate) mod discovery;
 pub(crate) mod fabrics;
 pub(crate) mod interact;
+pub(crate) mod payload;
+pub(crate) mod raw;
 pub(crate) mod window;
 
 use rs_matter::transport::network::Address;

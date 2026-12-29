@@ -1,4 +1,4 @@
-use matter_rs_wire::envelope::{CommandMessage, EventMessage};
+use matter_rs_wire::envelope::{CommandMessage, ErrorExtra, EventMessage};
 use matter_rs_wire::error::ServerErrorCode;
 use matter_rs_wire::server_info::ServerInfoMessage;
 
@@ -10,11 +10,12 @@ pub struct ConnId(pub u64);
 pub struct CommandError {
     pub code: ServerErrorCode,
     pub details: String,
+    pub extra: ErrorExtra,
 }
 
 impl CommandError {
     pub fn new(code: ServerErrorCode, details: impl Into<String>) -> Self {
-        Self { code, details: details.into() }
+        Self { code, details: details.into(), extra: ErrorExtra::default() }
     }
 }
 
