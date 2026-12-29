@@ -9,5 +9,7 @@ pub mod node_manager;
 pub mod real;
 pub mod commands;
 pub mod vendors;
+pub mod dcl;
+pub mod ota;
 
 pub(crate) mod lock;

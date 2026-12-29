@@ -11,9 +11,15 @@ serde_json.workspace = true
 chrono = "0.4"
 base64 = "0.22"
 tracing.workspace = true
-tokio = { version = "1", features = ["sync", "rt", "macros", "time", "process"] }
+tokio = { version = "1", features = ["sync", "rt", "macros", "time", "process", "fs", "io-util"] }
 async-trait.workspace = true
+# The DCL and firmware images are fetched over HTTPS. The root certificates are
+# compiled in: a `scratch` container has none of its own.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+# The version rs-matter uses, so there is one copy in the binary.
+sha2 = "0.11"
+rand = "0.10"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["sync", "rt", "macros", "time", "test-util"] }
+tokio = { version = "1", features = ["sync", "rt", "macros", "time", "test-util", "net"] }
 tempfile = "3"

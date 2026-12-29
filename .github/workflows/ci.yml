@@ -54,6 +54,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Type-check the release targets
+        # ring, for HTTPS, compiles some C, even for a type check.
+        env:
+          CC_x86_64_unknown_linux_musl: clang
+          CC_aarch64_unknown_linux_musl: clang
         run: >-
           cargo check --workspace --locked
           --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
