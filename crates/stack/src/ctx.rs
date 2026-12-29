@@ -12,10 +12,12 @@ use core::num::NonZeroU8;
 use core::pin::pin;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use embassy_futures::select::{select, Either};
 use embassy_time::{Duration, Instant, Timer};
 
+use matter_rs_controller::icd::Icd;
 use matter_rs_controller::stack_api::{StackError, StackErrorKind, StackEvent};
 use matter_rs_controller::storage::ServerIdentity;
 use rs_matter::crypto::Crypto;
@@ -43,6 +45,8 @@ pub(crate) struct StackCtx<C: Crypto> {
     pub fab_idx: NonZeroU8,
     pub identity: ServerIdentity,
     pub events: tokio::sync::mpsc::UnboundedSender<StackEvent>,
+    /// The nodes that sleep. Shared with the controller.
+    pub icd: Arc<Icd>,
     /// node_id -> the subscription id we established with that node.
     ///
     /// Keyed on the node, not the subscription id, because subscription ids are
@@ -91,6 +95,7 @@ impl<C: Crypto> StackCtx<C> {
         fab_idx: NonZeroU8,
         identity: ServerIdentity,
         events: tokio::sync::mpsc::UnboundedSender<StackEvent>,
+        icd: Arc<Icd>,
     ) -> Self {
         Self {
             matter,
@@ -98,6 +103,7 @@ impl<C: Crypto> StackCtx<C> {
             fab_idx,
             identity,
             events,
+            icd,
             subs: RefCell::new(HashMap::new()),
             liveness: RefCell::new(HashMap::new()),
             last_event: RefCell::new(HashMap::new()),

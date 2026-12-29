@@ -30,7 +30,9 @@ if (!hasIpv6) {
         let dummy = false;
         socket.bind = (...args) => {
             const wanted = typeof args[0] === "object" ? args[0].port : args[0];
-            dummy = wanted === MDNS_PORT;
+            dummy = wanted === MDNS_PORT || given.ipv6Only === true;
+            // The IPv4 socket is opened on the port of this one.
+            if (dummy && wanted) socket.address = () => ({ address: "::", family: "IPv6", port: wanted });
             return bind.call(socket, dummy ? 0 : wanted, "0.0.0.0", callback(args));
         };
         const send = socket.send;

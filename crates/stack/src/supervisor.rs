@@ -19,6 +19,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
+use embassy_futures::select::{select, Either};
 use embassy_time::{Duration, Instant, Timer};
 use matter_rs_controller::stack_api::{NodeConnState, StackError, StackEvent};
 use rs_matter::crypto::Crypto;
@@ -45,6 +46,7 @@ const MIN_INTERVAL_FLOOR_SECS: u16 = 0;
 /// Report at least this often even when nothing changes. Doubles as the liveness
 /// heartbeat: the device MUST send something within the `max_int` it grants (and
 /// it may grant less than this ceiling), which is what makes silence detectable.
+/// A battery device that sleeps longer is asked for that instead (`Icd::max_interval`).
 const MAX_INTERVAL_CEIL_SECS: u16 = 60;
 
 /// Grace on top of the granted `max_int` before declaring a subscription dead.
@@ -65,12 +67,34 @@ const BACKOFF_SCHEDULE_SECS: [u64; 5] = [2, 5, 10, 30, 60];
 
 pub(crate) async fn supervise<C: Crypto>(ctx: Rc<StackCtx<C>>, node_id: u64) {
     let mut backoff_idx = 0usize;
+    let icd = ctx.icd.clone();
+    // The first attempt is made whether the node sleeps or not. We do not know, as it
+    // was not heard of since we started.
+    let mut attempted = false;
     // The fabric label this node was last sent from here. A node that refuses it is
     // not asked again on every resubscribe.
     let mut label_sent: Option<String> = None;
 
     loop {
-        match establish(&ctx, node_id).await {
+        if attempted && !icd.awake(node_id) {
+            tracing::info!("node {node_id} is asleep, waiting for its Check-In");
+            icd.until_awake(node_id).await;
+            backoff_idx = 0;
+        }
+        attempted = true;
+        let mut changes = icd.changes(node_id);
+
+        let outcome = if icd.awake(node_id) {
+            establish(&ctx, node_id).await
+        } else {
+            // An attempt that a sleeping node does not answer slows down with every
+            // retransmission, and could miss the few seconds that it is awake.
+            match select(establish(&ctx, node_id), icd.until_awake(node_id)).await {
+                Either::First(outcome) => outcome,
+                Either::Second(()) => continue,
+            }
+        };
+        match outcome {
             Ok((established, device_label)) => {
                 // Reset only on success: a subscription that establishes and
                 // then goes silent immediately retries at delay 0, because the
@@ -83,6 +107,10 @@ pub(crate) async fn supervise<C: Crypto>(ctx: Rc<StackCtx<C>>, node_id: u64) {
                 // suspend between its insert and its return, so no cancellation
                 // can slip in before this line either.
                 let owned = SubscriptionGuard::new(&ctx, node_id, established.subscription_id);
+                let held = icd.hold_subscription(node_id);
+                // A device only checks in when it has no subscription. If it does that
+                // now, it lost this one, and there is no need to wait for it to go silent.
+                let checked_in = icd.next_check_in(node_id);
 
                 // A node that was offline when the fabric was renamed.
                 let label = fabrics::current_label(&ctx);
@@ -91,15 +119,16 @@ pub(crate) async fn supervise<C: Crypto>(ctx: Rc<StackCtx<C>>, node_id: u64) {
                     label_sent = Some(label);
                 }
 
-                watch_liveness(&ctx, node_id, established.max_int).await;
+                select(watch_liveness(&ctx, node_id, established.max_int), checked_in).await;
 
                 // Explicit, because releasing before announcing the loss is the
                 // point: any straggling report is then answered
                 // `InvalidSubscription` and the device tears its half down instead
                 // of feeding a subscription we have given up on.
                 drop(owned);
+                drop(held);
                 tracing::warn!(
-                    "node {node_id}: subscription {} went silent, resubscribing",
+                    "node {node_id}: subscription {} is gone, resubscribing",
                     established.subscription_id
                 );
                 let _ = ctx.events.send(StackEvent::NodeState {
@@ -113,11 +142,14 @@ pub(crate) async fn supervise<C: Crypto>(ctx: Rc<StackCtx<C>>, node_id: u64) {
                     node_id,
                     state: NodeConnState::Reconnecting,
                 });
-                Timer::after(backoff_delay(backoff_idx)).await;
-                // Saturating rather than wrapping: the index is only ever used
-                // clamped, but letting it count up forever is a needless
-                // overflow waiting for a long-absent node.
-                backoff_idx = backoff_idx.saturating_add(1);
+                // A battery device that checks in is there right now.
+                match select(Timer::after(backoff_delay(backoff_idx)), changes.changed()).await {
+                    // Saturating rather than wrapping: the index is only ever used
+                    // clamped, but letting it count up forever is a needless
+                    // overflow waiting for a long-absent node.
+                    Either::First(()) => backoff_idx = backoff_idx.saturating_add(1),
+                    Either::Second(()) => backoff_idx = 0,
+                }
             }
         }
     }
@@ -161,6 +193,7 @@ async fn establish<C: Crypto>(
     // Phase split for the error mapping: once `initiate` has returned Ok, a
     // `NotFound` is the device's IM status, not an mDNS resolution failure.
     let case_up = core::cell::Cell::new(false);
+    let max_interval = ctx.icd.max_interval(node_id, MAX_INTERVAL_CEIL_SECS);
     with_timeout_mapped(INTERVIEW_TIMEOUT_SECS, async {
         let exchange = Exchange::initiate(ctx.matter, &ctx.crypto, ctx.fab_idx, node_id).await?;
         case_up.set(true);
@@ -169,7 +202,7 @@ async fn establish<C: Crypto>(
         let mut chunk = loop {
             match sender.tx().await? {
                 TxOutcome::BuildRequest(builder) => {
-                    sender = build_subscribe_request(builder)?;
+                    sender = build_subscribe_request(builder, max_interval)?;
                 }
                 TxOutcome::GotResponse(c) => break c,
             }
@@ -248,6 +281,7 @@ fn label_is_stale(on_device: Option<&str>, ours: &str, sent: Option<&str>) -> bo
 /// Re-run on every MRP retransmit, so it must write the same bytes each time.
 fn build_subscribe_request<P: TLVBuilderParent>(
     builder: SubscribeReqBuilder<P>,
+    max_interval: u16,
 ) -> Result<P, Error> {
     let everything = GenericPath::new(None, None, None);
     let attr_paths = [AttrPath::from_gp(&everything)];
@@ -262,7 +296,7 @@ fn build_subscribe_request<P: TLVBuilderParent>(
         // we would never read.
         .keep_subs(false)?
         .min_int_floor(MIN_INTERVAL_FLOOR_SECS)?
-        .max_int_ceil(MAX_INTERVAL_CEIL_SECS)?
+        .max_int_ceil(max_interval)?
         .attr_requests_from(&attr_paths)?
         .event_requests_from(&event_paths)?
         // Filtered, as matter.js subscribes and as our own interview reads
@@ -447,7 +481,7 @@ mod tests {
         let builder =
             SubscribeReqBuilder::new(TLVWriteParent::new("test", &mut wb), &TLVTag::Anonymous)
                 .expect("start");
-        build_subscribe_request(builder).expect("build");
+        build_subscribe_request(builder, MAX_INTERVAL_CEIL_SECS).expect("build");
 
         let req = SubscribeReq::new(TLVElement::new(wb.as_slice()));
         assert!(!req.keep_subs().expect("KeepSubscriptions"));

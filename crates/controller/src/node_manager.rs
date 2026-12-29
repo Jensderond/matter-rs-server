@@ -1,6 +1,7 @@
 //! Consumes StackEvents from the stack thread and applies them to the
 //! registry + storage, fanning wire events out on the broadcast channel.
-//! Owns the Node-server availability semantics: 3-minute reconnect grace.
+//! Owns the Node-server availability semantics: 3-minute reconnect grace, or until
+//! the next Check-In is due for a battery device that sleeps longer than that.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -118,8 +119,14 @@ fn handle_event(
                     let available = registry.node_data(node_id).map(|n| n.available).unwrap_or(false);
                     if available && !grace_timers.contains_key(&node_id) {
                         let tx = grace_tx.clone();
+                        let icd = storage.icd().clone();
                         grace_timers.insert(node_id, tokio::spawn(async move {
                             tokio::time::sleep(RECONNECT_GRACE).await;
+                            // A device that sleeps cannot reconnect before it checks in.
+                            // It is only gone if it does not do that in time.
+                            while let Some(left) = icd.check_in_due(node_id) {
+                                tokio::time::sleep(left).await;
+                            }
                             let _ = tx.send(node_id);
                         }));
                     }
@@ -136,6 +143,7 @@ fn handle_event(
                 endpoints::replace(&mut e.record.attributes, attributes.into_iter().collect())
             }).unwrap_or_default();
             persist(registry, storage, node_id);
+            storage.icd().primed(node_id);
             endpoints::emit_node_updated(registry, events, node_id, &endpoints);
         }
         StackEvent::AttributesChanged { node_id, changes } => {
@@ -230,6 +238,7 @@ mod tests {
         tx: tokio::sync::mpsc::UnboundedSender<StackEvent>,
         events: tokio::sync::broadcast::Receiver<matter_rs_wire::envelope::EventMessage>,
         history: Arc<Mutex<VecDeque<serde_json::Value>>>,
+        storage: Arc<Storage>,
         _dir: tempfile::TempDir,
     }
 
@@ -244,8 +253,8 @@ mod tests {
         let (btx, brx) = tokio::sync::broadcast::channel(64);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let history = Arc::new(Mutex::new(VecDeque::new()));
-        NodeManager::spawn(registry.clone(), storage, btx, history.clone(), rx);
-        Rig { registry, tx, events: brx, history, _dir: dir }
+        NodeManager::spawn(registry.clone(), storage.clone(), btx, history.clone(), rx);
+        Rig { registry, tx, events: brx, history, storage, _dir: dir }
     }
 
     async fn next_event(rx: &mut tokio::sync::broadcast::Receiver<matter_rs_wire::envelope::EventMessage>)
@@ -281,6 +290,27 @@ mod tests {
         let ev = next_event(&mut r.events).await;
         assert_eq!(ev.event, "node_updated");
         assert_eq!(ev.data["available"], false);
+    }
+
+    /// A LIT device that is registered with can only reconnect after its next Check-In.
+    #[tokio::test(start_paused = true)]
+    async fn a_sleeping_device_stays_available_until_its_check_in_is_overdue() {
+        let mut r = rig();
+        r.tx.send(StackEvent::NodeState { node_id: 7, state: NodeConnState::Connected { max_interval_secs: 60 } }).unwrap();
+        let _ = next_event(&mut r.events).await;
+        r.tx.send(StackEvent::PrimingSnapshot { node_id: 7, attributes: [
+            ("0/40/21".to_string(), json!(0x0104_0000)), ("0/70/0".to_string(), json!(3600)),
+            ("0/70/8".to_string(), json!(1)), ("0/70/65532".to_string(), json!(5)),
+        ].into() }).unwrap();
+        let _ = next_event(&mut r.events).await;
+        r.storage.icd().register(7, [1; 16], 1);
+        r.tx.send(StackEvent::NodeState { node_id: 7, state: NodeConnState::Reconnecting }).unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        assert!(r.registry.node_data(7).unwrap().available, "asleep, not gone");
+        // The threshold of 5 s, 3600 s asleep and a margin of 10 s.
+        tokio::time::sleep(std::time::Duration::from_secs(16)).await;
+        let ev = next_event(&mut r.events).await;
+        assert_eq!((ev.event.as_str(), &ev.data["available"]), ("node_updated", &json!(false)));
     }
 
     #[tokio::test(start_paused = true)]

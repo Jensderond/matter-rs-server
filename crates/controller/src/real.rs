@@ -69,6 +69,8 @@ impl MatterController {
         let (events, _) = broadcast::channel(1024);
         let history = Arc::new(Mutex::new(VecDeque::new()));
 
+        tokio::spawn(commands::icd::register_lit_nodes(
+            stack.clone(), storage.clone(), identity.controller_node_id, storage.icd().primed_nodes()));
         NodeManager::spawn(registry.clone(), storage.clone(), events.clone(), history.clone(), stack_events);
 
         let test_nodes = Arc::new(TestNodes::default());
@@ -226,8 +228,10 @@ impl Controller for MatterController {
             "get_vendor_names" => commands::misc::get_vendor_names(self, args).await,
             "get_loglevel" => commands::misc::get_loglevel(self, args).await,
             "set_loglevel" => commands::misc::set_loglevel(self, args).await,
-            "get_icd_state" | "register_icd" | "unregister_icd" => commands::misc::icd_state(self, args).await,
-            "resync_icd" => commands::misc::resync_icd(self, args).await,
+            "get_icd_state" => commands::icd::get_icd_state(self, args).await,
+            "register_icd" => commands::icd::register_icd(self, args).await,
+            "unregister_icd" => commands::icd::unregister_icd(self, args).await,
+            "resync_icd" => commands::icd::resync_icd(self, args).await,
             "check_node_update" => commands::ota::check_node_update(self, args).await,
             "update_node" => commands::ota::update_node(self, args).await,
             "initiate_ota_upload" => commands::ota::initiate_ota_upload(self, conn).await,

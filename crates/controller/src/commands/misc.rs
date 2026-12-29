@@ -1,17 +1,8 @@
-//! Vendor names, loglevel get/set, and the honest ICD stubs.
-//!
-//! ICD (Intermittently Connected Device) support is not implemented by this
-//! controller. Rather than silently no-op or fake success, these handlers
-//! report their true state: ICD queries return "not registered / not
-//! supported". This keeps the 31-command surface fully routed (never falling through to "Unknown command") while
-//! being honest about what isn't backed by real functionality.
+//! Vendor names, and loglevel get/set.
 
 use serde_json::{json, Map, Value};
 
-use matter_rs_wire::node::IcdState;
-
 use crate::api::CommandError;
-use crate::commands::require_u64;
 use crate::real::MatterController;
 
 pub async fn get_vendor_names(c: &MatterController, args: &Map<String, Value>) -> Result<Value, CommandError> {
@@ -47,18 +38,6 @@ pub async fn set_loglevel(c: &MatterController, args: &Map<String, Value>) -> Re
     get_loglevel(c, args).await
 }
 
-pub async fn icd_state(c: &MatterController, args: &Map<String, Value>) -> Result<Value, CommandError> {
-    let node_id = require_u64(args, "node_id")?;
-    c.ensure_node(node_id)?;
-    Ok(serde_json::to_value(IcdState::not_registered()).unwrap())
-}
-
-pub async fn resync_icd(c: &MatterController, args: &Map<String, Value>) -> Result<Value, CommandError> {
-    let node_id = require_u64(args, "node_id")?;
-    c.ensure_node(node_id)?;
-    Ok(Value::Null)
-}
-
 #[cfg(test)]
 mod tests {
     use crate::real::test_rig::*;
@@ -84,19 +63,6 @@ mod tests {
         let v = call(&r, "set_loglevel", json!({"console_loglevel": "debug"})).await.unwrap();
         // NopLog ignores sets; shape is what matters here
         assert!(v.get("console_loglevel").is_some());
-    }
-
-    #[tokio::test]
-    async fn icd_stubs() {
-        let r = rig_with_nodes(vec![node_record(5)]);
-        let v = call(&r, "get_icd_state", json!({"node_id": 5})).await.unwrap();
-        assert_eq!(v["supported"], false);
-        assert_eq!(v["registered"], false);
-        assert_eq!(v["operating_mode"], serde_json::Value::Null);
-        let v = call(&r, "resync_icd", json!({"node_id": 5})).await.unwrap();
-        assert_eq!(v, serde_json::Value::Null);
-        let e = call(&r, "get_icd_state", json!({"node_id": 9})).await.unwrap_err();
-        assert_eq!(e.details, "Node 9 does not exist");
     }
 
     #[tokio::test]

@@ -55,8 +55,9 @@ use static_cell::StaticCell;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::ctx::StackCtx;
+use crate::icd::CheckInHandler;
 use crate::reports::{PendingReports, ReportSink};
-use crate::{hosted, identity, mdns, ops, supervisor, ReadyInfo, StackConfig};
+use crate::{hosted, icd, identity, mdns, ops, supervisor, ReadyInfo, StackConfig};
 
 /// The reply half of a request. A dropped sender means the caller gave up (its
 /// WS connection closed, say), which is normal and never an error here.
@@ -188,6 +189,9 @@ static STACK_CLAIMED: AtomicBool = AtomicBool::new(false);
 /// `try_uninit`/`try_init` rather than `uninit`/`init`: the latter panic, and a
 /// panic in the body of the stack thread would kill the stack with no diagnosis
 /// reaching the caller.
+///
+/// `port` is the one of our socket. It is announced over mDNS, and that is where a
+/// battery device sends its Check-Ins.
 #[allow(clippy::type_complexity)]
 fn claim_statics(port: u16) -> Option<(
     &'static Matter<'static>,
@@ -238,10 +242,10 @@ pub(crate) fn run_stack(
             tracing::info!("Matter transport bound on {addr}");
             addr.port()
         }
-        // A socket we just bound and cannot name is still a working socket for
-        // everything but devices that connect to us.
+        // A socket we just bound and cannot name is still a working socket, only not
+        // one that a device can find.
         Err(e) => {
-            tracing::debug!("could not read the local socket address: {e}");
+            tracing::warn!("could not read the local socket address: {e}");
             0
         }
     };
@@ -297,7 +301,14 @@ pub(crate) fn run_stack(
         fabric_index: fab_idx.get(),
     }));
 
-    let ctx = Rc::new(StackCtx::new(matter, crypto, fab_idx, identity, events));
+    let ctx = Rc::new(StackCtx::new(
+        matter,
+        crypto,
+        fab_idx,
+        identity,
+        events,
+        config.storage.icd().clone(),
+    ));
 
     // Construction mirrors
     // `rs-matter-ref/rs-matter/tests/im/subscription_reboot.rs:286-298`.
@@ -310,14 +321,16 @@ pub(crate) fn run_stack(
         ReportSink(ctx.clone()),
         im_state,
     );
-    // `Responder::new_default` plus the firmware downloads.
+    // `Responder::new_default`, plus the firmware downloads and somebody who takes the
+    // Check-Ins of battery devices.
+    let secure_channel = SecureChannel::new_with_handler(matter, &ctx.crypto, &im, CheckInHandler(ctx.clone()));
     let download_buffers = hosted::DownloadBuffers::new();
     let responder = Responder::new(
         "Responder",
         ChainedExchangeHandler::new(
             PROTO_ID_INTERACTION_MODEL,
             &im,
-            SecureChannel::new(im.matter(), im.crypto(), &im),
+            secure_channel,
         )
         .chain(PROTO_ID_BDX, hosted::downloads(&download_buffers, config.ota.clone())),
         matter,
@@ -543,6 +556,7 @@ fn forget_node(
 ///
 /// Every arm ignores the send result: a caller that gave up is normal.
 async fn handle_request<C: Crypto>(ctx: Rc<StackCtx<C>>, req: StackRequest) {
+    let Some(req) = icd::hold(&ctx, req).await else { return };
     match req {
         StackRequest::Commission { req, reply } => {
             let _ = reply.send(ops::commission::commission(&ctx, req).await);

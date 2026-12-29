@@ -6,6 +6,7 @@
 pub mod border_routers;
 pub(crate) mod ctx;
 pub(crate) mod hosted;
+pub(crate) mod icd;
 pub mod identity;
 pub(crate) mod mdns;
 pub mod migration;

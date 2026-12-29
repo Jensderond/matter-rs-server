@@ -11,6 +11,10 @@ matter-rs-gen = { path = "../gen" }
 # nodes past the 30th or so took the sessions of others, which then dropped out and
 # came back all the time. 64 is the most rs-matter 0.5 offers.
 rs-matter = { version = "0.5.1", features = ["async-io", "max-sessions-64", "case-resumption"] }
+# Not used here: rs-matter logs through it, and at trace level prints every payload in
+# the clear. That includes the key that we register with a battery device, so that level
+# is compiled out.
+log = { version = "0.4", features = ["max_level_debug"] }
 embassy-futures = "0.1"
 embassy-time = { version = "0.5", features = ["std"] }
 embassy-time-queue-utils = { version = "0.3", features = ["generic-queue-64"] }
