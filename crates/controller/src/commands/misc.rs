@@ -147,8 +147,7 @@ mod tests {
             let e = call(&r, name, json!({"node_id": 1})).await.unwrap_err();
             assert!(!e.details.starts_with("Unknown command"), "{name}");
         }
-        for name in ["import_test_node", "send_webrtc_provider_command", "subscribe_attribute",
-                     "get_thread_diagnostics", "get_thread_border_routers", "get_network_topology"] {
+        for name in ["import_test_node", "send_webrtc_provider_command", "subscribe_attribute"] {
             let e = call(&r, name, json!({})).await.unwrap_err();
             assert_eq!(e.code.code(), 9, "{name} must be Unknown command");
         }

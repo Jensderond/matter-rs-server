@@ -17,6 +17,7 @@ use crate::node_manager::NodeManager;
 use crate::registry::Registry;
 use crate::stack_api::{Stack, StackEvent};
 use crate::storage::{ConfigData, ServerIdentity, Storage};
+use crate::thread::NetworkServices;
 
 pub trait LogLevels: Send + Sync + 'static {
     fn get(&self) -> (String, Option<String>);
@@ -42,6 +43,7 @@ pub struct MatterController {
     pub(crate) label_locked: bool,
     pub(crate) label_owner: Mutex<Option<ConnId>>,
     pub(crate) log: Arc<dyn LogLevels>,
+    pub(crate) network: NetworkServices,
 }
 
 impl MatterController {
@@ -63,11 +65,12 @@ impl MatterController {
 
         NodeManager::spawn(registry.clone(), storage.clone(), events.clone(), history.clone(), stack_events);
 
+        let network = NetworkServices::new(registry.clone(), stack.clone(), storage.clone(), events.clone());
         let ctrl = Arc::new(Self {
             stack, storage, registry, identity, fabric_index, sdk_version,
             config: Mutex::new(config), config_write: tokio::sync::Mutex::new(()),
             alloc_lock: tokio::sync::Mutex::new(()),
-            events, history, label_locked, label_owner: Mutex::new(None), log,
+            events, history, label_locked, label_owner: Mutex::new(None), log, network,
         });
 
         // Kick off supervisors for every already-commissioned node.
@@ -79,6 +82,13 @@ impl MatterController {
         });
 
         ctrl
+    }
+
+    /// Turns on everything `--disable-thread-diagnostics` leaves off. What is returned
+    /// is where the border routers that are found have to go.
+    pub fn enable_thread_diagnostics(&self, rest_port: u16) -> Arc<crate::border_routers::BorderRouters> {
+        self.network.enable_diagnostics(self.events.clone(), rest_port);
+        self.network.border_routers.clone()
     }
 
     pub(crate) fn config_snapshot(&self) -> ConfigData { lock(&self.config).clone() }
@@ -196,6 +206,9 @@ impl Controller for MatterController {
             "resync_icd" => commands::misc::resync_icd(self, args).await,
             "check_node_update" => commands::misc::check_node_update(self, args).await,
             "update_node" => commands::misc::update_node(self, args).await,
+            "get_network_topology" => commands::thread::get_network_topology(self, args).await,
+            "get_thread_border_routers" => commands::thread::get_border_routers(self, args).await,
+            "get_thread_diagnostics" => commands::thread::get_diagnostics(self, args).await,
             // The catch-all stays last.
             other => Err(CommandError::new(
                 ServerErrorCode::InvalidCommand, format!("Unknown command: {other}"))),

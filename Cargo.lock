@@ -1534,9 +1534,11 @@ name = "matter-rs-controller"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "base64",
  "chrono",
  "matter-rs-wire",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
