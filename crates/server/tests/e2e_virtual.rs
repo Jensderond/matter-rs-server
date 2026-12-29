@@ -128,15 +128,104 @@ async fn commissions_controls_and_reports_a_virtual_matter_js_device() {
     kill_device(&mut device).await;
 }
 
+/// Vendor clusters by name, the poller, and test nodes next to a real one, against
+/// `scripts/matterjs-vendor-device.cjs`. Takes two to three minutes: the poller waits
+/// up to a minute before its first round and a minute between rounds.
+#[tokio::test]
+#[ignore = "needs npx + a LAN interface; set MRS_E2E=1 and see scripts/e2e-virtual-device.md"]
+async fn resolves_and_polls_vendor_clusters_of_a_matter_js_device() {
+    if std::env::var("MRS_E2E").as_deref() != Ok("1") {
+        eprintln!("skipping: set MRS_E2E=1 to run the virtual-device e2e");
+        return;
+    }
+    let iface = std::env::var("MRS_E2E_INTERFACE").unwrap_or_else(|_| "en0".into());
+    let device_dir = tempfile::tempdir().unwrap();
+    let server_dir = tempfile::tempdir().unwrap();
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/matterjs-vendor-device.cjs");
+    let (mut device, code) = start_matterjs(&["node", script], device_dir.path()).await;
+    let (mut server, addr) = start_server(server_dir.path(), &iface).await;
+
+    let mut ws = connect(&addr).await;
+    send(&mut ws, "1", "start_listening", json!({})).await;
+    expect_result(&mut ws, "1", REPLY_CAP).await;
+    send(&mut ws, "2", "commission_with_code", json!({"code": code})).await;
+    let node = expect_result(&mut ws, "2", COMMISSION_CAP).await;
+    let (watt, voltage) = ("1/319486977/319422474", "1/319486977/319422472");
+    let watt_at_start = node["attributes"][watt].as_f64().unwrap_or_else(|| panic!("no Eve cluster in {node}"));
+    assert_eq!(node["attributes"][voltage], 230.5);
+    await_available(&mut ws, true, COMMISSION_CAP).await;
+
+    // --- a command, an attribute write and an event of vendor clusters --------
+    send(&mut ws, "3", "device_command", json!({
+        "node_id": 1, "endpoint_id": 1, "cluster_id": 0x120B_FC01_u32, "command_name": "sirenActivate",
+        "payload": {"sirenType": 3, "volume": 200, "duration": 600},
+    })).await;
+    // The report may come before or after the reply, so collect all three.
+    let deadline = tokio::time::Instant::now() + REPLY_CAP;
+    let (mut replied, mut siren, mut event) = (false, None, None);
+    while !replied || siren.is_none() || event.is_none() {
+        let v = next_json(&mut ws, "the reply, the report and the event of sirenActivate", deadline).await;
+        assert!(v.get("error_code").is_none(), "sirenActivate failed: {v}");
+        replied |= v["message_id"] == "3";
+        match v["event"].as_str() {
+            Some("attribute_updated") => siren = Some(v["data"].clone()),
+            Some("node_event") => event = Some(v["data"].clone()),
+            _ => {}
+        }
+    }
+    assert_eq!(siren.unwrap(), json!([1, "1/302775297/20", 3]));
+    assert_eq!(event.unwrap()["data"], json!({"countDelta": 600, "observationDuration": 60}));
+
+    send(&mut ws, "4", "write_attribute", json!({
+        "node_id": 1, "attribute_path": "1/302775297/20", "value": 0,
+    })).await;
+    assert_eq!(expect_result(&mut ws, "4", REPLY_CAP).await[0]["Status"], 0);
+    assert_eq!(await_event(&mut ws, "attribute_updated", REPLY_CAP).await["data"], json!([1, "1/302775297/20", 0]));
+
+    // --- a test node beside it ------------------------------------------------
+    let dump = include_str!("../../controller/tests/fixtures/ha-device-diagnostics.json");
+    send(&mut ws, "5", "import_test_node", json!({"dump": dump})).await;
+    let by = tokio::time::Instant::now() + REPLY_CAP;
+    let added = next_json(&mut ws, "node_added", by).await;
+    let test_node = added["data"]["node_id"].as_u64().unwrap();
+    assert_eq!((added["event"].as_str(), test_node), (Some("node_added"), 0xFFFF_FFFE_0000_0000));
+    assert_eq!(next_json(&mut ws, "the reply", by).await, json!({"message_id": "5", "result": null}));
+    send(&mut ws, "6", "read_attribute", json!({"node_id": test_node, "attribute_path": watt})).await;
+    assert_eq!(expect_result(&mut ws, "6", REPLY_CAP).await, json!({watt: 0.0}));
+
+    // --- the poller -------------------------------------------------------------
+    // The device never reports these, and changes only the power. The test node has
+    // the same cluster, and must not be polled.
+    let mut last = watt_at_start;
+    for _ in 0..2 {
+        let ev = await_event(&mut ws, "attribute_updated", Duration::from_secs(75)).await;
+        assert_eq!((&ev["data"][0], &ev["data"][1]), (&json!(1), &json!(watt)), "event was {ev}");
+        let now = ev["data"][2].as_f64().unwrap();
+        assert!(now > last, "{now} W after {last} W");
+        last = now;
+    }
+
+    let _ = server.kill().await;
+    kill_device(&mut device).await;
+}
+
 /// Spawns the device and scrapes its QR payload, returning `(child, "MT:…")`.
 ///
 /// `-p` is not optional: `npx -y @matter/examples matter-device` fails with
 /// "could not determine executable to run" because the package ships nine bins
 /// and none matches the package name.
 async fn start_device(storage: &std::path::Path) -> (Child, String) {
+    start_matterjs(&["matter-device"], storage).await
+}
+
+/// `start_device` for any command that npx can run with the matter.js packages.
+async fn start_matterjs(command: &[&str], storage: &std::path::Path) -> (Child, String) {
     let mut child = Command::new("npx")
-        .args(["-y", "-p", "@matter/examples", "matter-device"])
+        .args(["-y", "-p", "@matter/examples"])
+        .args(command)
         .env("MATTER_STORAGE_PATH", storage)
+        // Only for our own script; `matter-device` stays on the default port.
+        .env("MATTER_DEVICE_PORT", "5541")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
@@ -181,14 +270,15 @@ async fn start_device(storage: &std::path::Path) -> (Child, String) {
 /// Kill the device's whole process group, then reap the child we own.
 ///
 /// `process_group(0)` made the spawned `npx` the group leader, so its pgid equals
-/// its pid and `kill -KILL -<pid>` reaches the `.bin/matter-device` grandchild too.
+/// its pid and `kill -KILL -- -<pid>` reaches the `.bin/matter-device` grandchild too.
 /// Via `kill(1)` rather than a `nix`/`libc` dependency, matching `smoke.rs`'s
 /// SIGTERM helper. Best-effort throughout: this is cleanup, and the `kill_on_drop`
 /// on the handle is still the backstop for the direct child.
 async fn kill_device(device: &mut Child) {
     if let Some(pid) = device.id() {
         let _ = tokio::process::Command::new("kill")
-            .args(["-KILL", &format!("-{pid}")])
+            // Without the `--`, procps 4.0.4 reports success and kills nothing.
+            .args(["-KILL", "--", &format!("-{pid}")])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
