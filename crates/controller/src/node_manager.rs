@@ -105,6 +105,7 @@ fn handle_event(
                 tracing::debug!("state event for unknown node {node_id}, dropping");
                 return;
             }
+            registry.with_entry(node_id, |e| e.connected = matches!(state, NodeConnState::Connected { .. }));
             match state {
                 NodeConnState::Connected { .. } => {
                     if let Some(t) = grace_timers.remove(&node_id) { t.abort(); }

@@ -14,6 +14,8 @@ use crate::storage::NodeRecord;
 pub struct NodeEntry {
     pub record: NodeRecord,
     pub available: bool,
+    /// The subscription is up now. `available` stays true for a while after it is lost.
+    pub connected: bool,
 }
 
 pub struct Registry {
@@ -23,7 +25,7 @@ pub struct Registry {
 impl Registry {
     pub fn new(records: Vec<NodeRecord>) -> Self {
         let inner = records.into_iter()
-            .map(|record| (record.node_id, NodeEntry { record, available: false }))
+            .map(|record| (record.node_id, NodeEntry { record, available: false, connected: false }))
             .collect();
         Self { inner: Mutex::new(inner) }
     }
@@ -34,7 +36,7 @@ impl Registry {
     pub fn is_empty(&self) -> bool { self.len() == 0 }
 
     pub fn insert(&self, record: NodeRecord) {
-        lock(&self.inner).insert(record.node_id, NodeEntry { record, available: false });
+        lock(&self.inner).insert(record.node_id, NodeEntry { record, available: false, connected: false });
     }
     pub fn remove(&self, node_id: u64) -> bool {
         lock(&self.inner).remove(&node_id).is_some()

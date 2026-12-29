@@ -52,6 +52,12 @@ pub struct Config {
     #[arg(long = "default-fabric-label", env = "DEFAULT_FABRIC_LABEL")]
     pub default_fabric_label: Option<String>,
 
+    /// Seconds between two reads of the energy values of Eve plugs that do not report
+    /// them. A longer interval means less Thread traffic.
+    #[arg(long = "custom-cluster-poll-interval", env = "CUSTOM_CLUSTER_POLL_INTERVAL",
+          default_value_t = 60, value_parser = clap::value_parser!(u64).range(60..=86_400))]
+    pub custom_cluster_poll_interval: u64,
+
     // ---- accepted-but-ignored (out of scope in v1; see design spec) ----
     #[arg(long = "bluetooth-adapter", env = "BLUETOOTH_ADAPTER", hide = true)]
     pub bluetooth_adapter: Option<u32>,
@@ -108,6 +114,7 @@ mod tests {
         "DEFAULT_FABRIC_LABEL",
         "BLUETOOTH_ADAPTER",
         "BLE_PROXY",
+        "CUSTOM_CLUSTER_POLL_INTERVAL",
     ];
 
     /// Clears every `Config` env binding, then runs `f` while holding
@@ -172,6 +179,23 @@ mod tests {
             ])
             .unwrap();
             assert!(c.ble_proxy); // captured, warned about at startup, never acted on
+        });
+    }
+
+    #[test]
+    fn custom_cluster_poll_interval_is_60_to_86400() {
+        with_clean_env(|| {
+            let parse = |v: &str| {
+                Config::try_parse_from(["matter-rs-server", "--custom-cluster-poll-interval", v])
+                    .map(|c| c.custom_cluster_poll_interval)
+            };
+            assert_eq!(Config::try_parse_from(["matter-rs-server"]).unwrap().custom_cluster_poll_interval, 60);
+            assert_eq!(parse("60").unwrap(), 60);
+            assert_eq!(parse("86400").unwrap(), 86_400);
+            assert!(parse("59").is_err() && parse("86401").is_err() && parse("0").is_err());
+            std::env::set_var("CUSTOM_CLUSTER_POLL_INTERVAL", "300");
+            assert_eq!(Config::try_parse_from(["matter-rs-server"]).unwrap().custom_cluster_poll_interval, 300);
+            std::env::remove_var("CUSTOM_CLUSTER_POLL_INTERVAL");
         });
     }
 
