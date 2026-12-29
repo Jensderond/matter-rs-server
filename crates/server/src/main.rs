@@ -5,8 +5,10 @@ use clap::Parser;
 
 use matter_rs_controller::stack_api::{Stack, StackEvent};
 use matter_rs_controller::storage::{normalize_fabric_label, Storage};
-use matter_rs_server::{config::Config, http, logging};
+use matter_rs_server::{ble, config::Config, http, logging};
+use matter_rs_stack::ble::{Bluetooth, ProxyRequest};
 use socket2::{Domain, Protocol, Socket, Type};
+use tokio::sync::mpsc;
 
 /// How long the Matter stack gets to establish (or load) the fabric identity
 /// before we give up. Generating a CA plus a NOC is fast; a slow or read-only
@@ -25,6 +27,31 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 enum StopReason {
     Signal,
     StackDied,
+}
+
+/// Where to look for new devices next to the IP network, and for `/ble` what is
+/// asked of it.
+fn bluetooth(config: &Config) -> (Bluetooth, Option<mpsc::UnboundedReceiver<ProxyRequest>>) {
+    let adapter = config.bluetooth_adapter.0;
+    if config.ble_proxy {
+        if adapter.is_some() {
+            tracing::warn!("--ble-proxy and --bluetooth-adapter are mutually exclusive. Using --ble-proxy.");
+        }
+        tracing::info!("BLE proxy mode enabled");
+        let (requests, rx) = mpsc::unbounded_channel();
+        return (Bluetooth::Proxy(requests), Some(rx));
+    }
+    match adapter {
+        Some(id) if cfg!(target_os = "linux") => {
+            tracing::info!("Bluetooth enabled (hci-id={id})");
+            (Bluetooth::Adapter(id), None)
+        }
+        Some(_) => {
+            tracing::warn!("--bluetooth-adapter only works on Linux and is ignored");
+            (Bluetooth::Off, None)
+        }
+        None => (Bluetooth::Off, None),
+    }
 }
 
 /// Report a startup failure the way an operator reads it — without a panic
@@ -132,6 +159,7 @@ async fn main() {
         None => storage.load_config().fabric_label,
     };
 
+    let (bluetooth, ble_requests) = bluetooth(&config);
     let (stack, mut stack_events, ready) = matter_rs_stack::spawn(matter_rs_stack::StackConfig {
         storage: storage.clone(),
         fabric_id: config.fabric_id,
@@ -140,6 +168,7 @@ async fn main() {
         primary_interface: config.primary_interface.clone(),
         // For test runs only, hence an environment variable and not a flag.
         mdns_hostname: std::env::var("MRS_MDNS_HOSTNAME").ok().filter(|h| !h.is_empty()),
+        bluetooth,
     });
 
     // Three distinct failure modes, all fatal, none of them "still starting":
@@ -207,7 +236,11 @@ async fn main() {
         shutdown: shutdown_rx,
         allowed_origins: config.allowed_origin.clone().into(),
     };
-    let router = http::build_router(state);
+    let mut router = http::build_router(state);
+    if let Some(requests) = ble_requests {
+        let allowed_origins = config.allowed_origin.clone().into();
+        router = router.merge(ble::router(requests, shutdown_tx.subscribe(), allowed_origins));
+    }
 
     // Bind each --listen-address (or all interfaces when none given).
     let is_default_bind = config.listen_address.is_empty();

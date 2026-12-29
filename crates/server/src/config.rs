@@ -10,6 +10,29 @@ fn dirs_next_home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// `--bluetooth-adapter`, off if `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Adapter(pub Option<u32>);
+
+/// The values of matterjs-server, where "off" is a value too.
+fn parse_adapter(value: &str) -> Result<Adapter, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "false" | "no" | "off" => Ok(Adapter(None)),
+        "true" | "yes" | "on" => {
+            Err("needs the HCI ID of the adapter (e.g. 0 for hci0)".into())
+        }
+        id => id.parse().map(|id| Adapter(Some(id))).map_err(|_| "expected a number, as in 0 for hci0".into()),
+    }
+}
+
+fn parse_switch(value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "" | "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err("expected true or false".into()),
+    }
+}
+
 /// CLI compatible with matterjs-server's (docs/cli.md there). Out-of-scope
 /// flags are accepted + warned + ignored so existing unit files keep starting.
 #[derive(Debug, Parser)]
@@ -52,11 +75,20 @@ pub struct Config {
     #[arg(long = "default-fabric-label", env = "DEFAULT_FABRIC_LABEL")]
     pub default_fabric_label: Option<String>,
 
-    // ---- accepted-but-ignored (out of scope in v1; see design spec) ----
-    #[arg(long = "bluetooth-adapter", env = "BLUETOOTH_ADAPTER", hide = true)]
-    pub bluetooth_adapter: Option<u32>,
-    #[arg(long = "ble-proxy", env = "BLE_PROXY", hide = true, default_value_t = false)]
+    /// Pair new devices with this host's Bluetooth: the <N> of hciN. Linux only.
+    // Not an `Option`, which clap would take for an optional flag without "off".
+    #[arg(long = "bluetooth-adapter", env = "BLUETOOTH_ADAPTER", value_name = "N",
+          default_value = "", hide_default_value = true, value_parser = parse_adapter)]
+    pub bluetooth_adapter: Adapter,
+
+    /// Pair new devices with the Bluetooth of other programs, such as Home Assistant,
+    /// which connect to /ble. Wins over --bluetooth-adapter.
+    #[arg(long = "ble-proxy", env = "BLE_PROXY", value_name = "BOOL", num_args = 0..=1,
+          default_value = "false", default_missing_value = "true", hide_default_value = true,
+          value_parser = parse_switch, action = clap::ArgAction::Set)]
     pub ble_proxy: bool,
+
+    // ---- accepted-but-ignored (out of scope in v1; see design spec) ----
     #[arg(long = "disable-ota", hide = true, default_value_t = false)]
     pub disable_ota: bool,
     #[arg(long = "ota-provider-dir", hide = true)]
@@ -73,8 +105,6 @@ impl Config {
     /// Log one warning per supplied out-of-scope flag.
     pub fn warn_ignored(&self) {
         let mut ignored: Vec<&str> = Vec::new();
-        if self.bluetooth_adapter.is_some() { ignored.push("--bluetooth-adapter"); }
-        if self.ble_proxy { ignored.push("--ble-proxy"); }
         if self.disable_ota { ignored.push("--disable-ota"); }
         if self.ota_provider_dir.is_some() { ignored.push("--ota-provider-dir"); }
         if self.disable_dashboard { ignored.push("--disable-dashboard"); }
@@ -162,8 +192,6 @@ mod tests {
             // An existing matterjs-server unit file must never fail to start.
             let c = Config::try_parse_from([
                 "matter-rs-server",
-                "--bluetooth-adapter", "0",
-                "--ble-proxy",
                 "--disable-ota",
                 "--ota-provider-dir", "/tmp/ota",
                 "--disable-dashboard",
@@ -171,7 +199,29 @@ mod tests {
                 "--production-mode",
             ])
             .unwrap();
-            assert!(c.ble_proxy); // captured, warned about at startup, never acted on
+            assert!(c.disable_ota); // captured, warned about at startup, never acted on
+        });
+    }
+
+    #[test]
+    fn bluetooth_flags_take_the_values_of_matterjs_server() {
+        with_clean_env(|| {
+            let parse = |args: &[&str]| {
+                let args = ["matter-rs-server"].iter().chain(args);
+                Config::try_parse_from(args).map(|c| (c.ble_proxy, c.bluetooth_adapter.0)).map_err(|e| e.to_string())
+            };
+            assert_eq!(parse(&[]).unwrap(), (false, None));
+            assert_eq!(parse(&["--ble-proxy", "--bluetooth-adapter", "1"]).unwrap(), (true, Some(1)));
+            assert_eq!(parse(&["--ble-proxy", "off", "--bluetooth-adapter=false"]).unwrap(), (false, None));
+            assert!(parse(&["--bluetooth-adapter", "on"]).unwrap_err().contains("0 for hci0"));
+            assert!(parse(&["--bluetooth-adapter", "hci0"]).is_err());
+            assert!(parse(&["--ble-proxy", "maybe"]).is_err());
+
+            std::env::set_var("BLE_PROXY", "1");
+            std::env::set_var("BLUETOOTH_ADAPTER", "");
+            assert_eq!(parse(&[]).unwrap(), (true, None));
+            std::env::remove_var("BLE_PROXY");
+            std::env::remove_var("BLUETOOTH_ADAPTER");
         });
     }
 
