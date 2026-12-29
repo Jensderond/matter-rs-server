@@ -6,6 +6,7 @@ pub mod fabrics;
 pub mod interaction;
 pub mod misc;
 pub mod onboarding;
+pub mod raw_interaction;
 pub mod nodes;
 
 use serde_json::{Map, Value};

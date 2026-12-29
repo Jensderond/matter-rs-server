@@ -225,7 +225,7 @@ fn schedule(cmd: &CommandMessage) -> Schedule {
         | "get_vendor_names" | "get_loglevel" | "set_loglevel"
         | "parse_onboarding_payload" => Schedule::Inline,
 
-        "device_command" | "read_attribute"
+        "device_command" | "batched_device_commands" | "read_attribute" | "read"
         | "write_attribute" | "interview_node"
         | "remove_node" | "open_commissioning_window" | "get_matter_fabrics"
         | "remove_matter_fabric" | "set_acl_entry" | "set_node_binding" => {

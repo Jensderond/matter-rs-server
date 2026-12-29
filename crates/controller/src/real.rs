@@ -174,6 +174,8 @@ impl Controller for MatterController {
             "read_attribute" => commands::interaction::read_attribute(self, args).await,
             "write_attribute" => commands::interaction::write_attribute(self, args).await,
             "device_command" => commands::interaction::device_command(self, args).await,
+            "read" => commands::raw_interaction::read(self, args).await,
+            "batched_device_commands" => commands::raw_interaction::batched_device_commands(self, args).await,
             "parse_onboarding_payload" => commands::onboarding::parse_onboarding_payload(self, args),
             "commission_with_code" => commands::commissioning::commission_with_code(self, args).await,
             "commission_on_network" => commands::commissioning::commission_on_network(self, args).await,
