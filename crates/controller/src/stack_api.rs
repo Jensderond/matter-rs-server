@@ -156,7 +156,27 @@ pub struct DeviceFabric {
 #[derive(Debug, Clone)]
 pub struct DiscoveredDevice {
     pub instance_name: String,
-    pub address: String, // "ip:port"
+    /// "ip:port", best first and never empty.
+    pub addresses: Vec<String>,
+    /// `None` when the device's TXT record was not received.
+    pub txt: Option<CommissionableTxt>,
+}
+
+/// The mDNS TXT record of a commissionable device (Matter Core spec 4.3.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommissionableTxt {
+    pub discriminator: Option<u16>,
+    pub commissioning_mode: Option<u8>,
+    pub vendor_id: Option<u16>,
+    pub product_id: Option<u16>,
+    pub device_type: Option<u32>,
+    pub device_name: Option<String>,
+    pub rotating_id: Option<String>,
+    pub pairing_hint: Option<u32>,
+    pub pairing_instruction: Option<String>,
+    pub session_idle_interval_ms: Option<u32>,
+    pub session_active_interval_ms: Option<u32>,
+    pub tcp_server: bool,
 }
 
 /// One attribute path; None = wildcard on that segment.

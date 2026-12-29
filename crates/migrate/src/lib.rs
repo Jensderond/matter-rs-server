@@ -3,8 +3,10 @@
 
 pub mod checks;
 pub mod convert;
+pub mod credentials;
 pub mod decode;
 pub mod jsdb;
+mod plain_drivers;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -45,6 +47,8 @@ pub struct Report {
     pub fabric_label: String,
     pub next_node_id: u64,
     pub nodes: Vec<(u64, u8, FabricIndexSource)>, // (node id, resolved index, how)
+    pub wifi_networks: Vec<(String, String)>, // (credential id, SSID); the password stays out
+    pub thread_datasets: Vec<String>, // credential ids; a dataset holds the network key
     pub checks: Vec<CheckOutcome>,
     pub rcac_serial_note: Option<String>,
     /// Not failures, but the operator has to read them.
@@ -84,6 +88,16 @@ impl std::fmt::Display for Report {
                 writeln!(f, "  node {id}: fabric index {index} — {how}")?;
             }
         }
+        if !(self.wifi_networks.is_empty() && self.thread_datasets.is_empty()) {
+            writeln!(f)?;
+        }
+        // Quoted: an SSID can hold anything.
+        for (id, ssid) in &self.wifi_networks {
+            writeln!(f, "Wi-Fi credentials {id:?}: found, for the network {ssid:?}")?;
+        }
+        for id in &self.thread_datasets {
+            writeln!(f, "Thread dataset {id:?}: found")?;
+        }
         writeln!(f)?;
         for c in &self.checks {
             let status = if c.passed { "ok" } else { "FAILED" };
@@ -108,6 +122,7 @@ impl std::fmt::Display for Report {
         writeln!(f)?;
         match &self.wrote {
             Some(path) => write!(f, "wrote {}", path.display()),
+            None if !self.ok() => write!(f, "a check failed — nothing written"),
             None => write!(f, "dry run — nothing written (pass --write to migrate)"),
         }
     }
@@ -127,7 +142,7 @@ pub enum MigrateError {
          It cannot be migrated yet, also not after updating matterjs-server; nothing was written"
     )]
     OldRootKeyIdentifier,
-    #[error("--from and --to are the same directory")]
+    #[error("the source and the destination are the same directory")]
     SamePath,
     #[error("writing {path}: {source}")]
     Write {
@@ -194,17 +209,10 @@ fn scan_python_leftovers(from: &Path) -> Vec<String> {
     found
 }
 
-/// The next node id matterjs-server itself would use. `Ok(None)` when the store
-/// has no `config` namespace; `Err` says why an existing one was not used.
-fn source_next_node_id(from: &Path) -> Result<Option<u64>, String> {
+/// matterjs-server's own `config` namespace, `None` when the store has none.
+fn open_source_config(from: &Path) -> Result<Option<JsDb>, crate::jsdb::JsdbError> {
     let dir = from.join("config");
-    if !dir.is_dir() {
-        return Ok(None);
-    }
-    let config = JsDb::open_namespace(&dir).map_err(|e| e.to_string())?;
-    crate::convert::source_next_node_id(&config)
-        .map(Some)
-        .ok_or_else(|| format!("{} holds no usable nextNodeId", dir.display()))
+    if dir.is_dir() { JsDb::open_namespace(&dir).map(Some) } else { Ok(None) }
 }
 
 /// What the operator should know about the node list, beyond the checks.
@@ -271,12 +279,33 @@ pub fn run(opts: &Options) -> Result<Report, MigrateError> {
     let nodes = crate::convert::plan_nodes(&db, &root_public_key)?;
     let mut config = crate::convert::config_from(&source, &nodes);
     let mut warnings = node_warnings(&db, &nodes);
-    // Home Assistant may still know a removed device by its node id, so
-    // continue matterjs-server's own numbering instead of reusing one.
-    match source_next_node_id(&opts.from) {
-        Ok(next) => config.next_node_id = config.next_node_id.max(next.unwrap_or(0)),
-        Err(reason) => warnings.push(format!(
-            "could not read matterjs-server's next node id, continuing after the highest one in use: {reason}"
+    // matter.js removes its lock on a clean stop. A leftover one says little about
+    // whether that process still runs, certainly from another container.
+    if opts.from.join(&namespace).join("matter.lock").exists() {
+        warnings.push(
+            "matterjs-server is still running on this store, or was killed. Stop it before the new server \
+             starts: two controllers with the same identity disturb each other."
+                .to_string(),
+        );
+    }
+    match open_source_config(&opts.from) {
+        Ok(None) => {}
+        Ok(Some(source_config)) => {
+            // Home Assistant may still know a removed device by its node id, so
+            // continue matterjs-server's own numbering instead of reusing one.
+            match crate::convert::source_next_node_id(&source_config) {
+                Some(next) => config.next_node_id = config.next_node_id.max(next),
+                None => warnings.push(
+                    "matterjs-server's configuration holds no usable next node id, continuing after the highest \
+                     one in use"
+                        .to_string(),
+                ),
+            }
+            warnings.extend(crate::credentials::copy_into(&mut config, &source_config));
+        }
+        Err(e) => warnings.push(format!(
+            "could not read matterjs-server's configuration, so stored Wi-Fi and Thread credentials are not \
+             migrated and node ids continue after the highest one in use: {e}"
         )),
     }
 
@@ -310,6 +339,8 @@ pub fn run(opts: &Options) -> Result<Report, MigrateError> {
         fabric_label: config.fabric_label.clone(),
         next_node_id: config.next_node_id,
         nodes: node_rows,
+        wifi_networks: config.wifi_credentials.iter().map(|(id, c)| (id.clone(), c.ssid.clone())).collect(),
+        thread_datasets: config.thread_datasets.keys().cloned().collect(),
         checks: outcomes,
         rcac_serial_note,
         warnings,

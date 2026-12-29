@@ -55,7 +55,8 @@ pub struct CommissionableNodeData {
     pub device_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pairing_instruction: Option<String>,
-    pub pairing_hint: u32,
+    /// -1 when the device does not give one.
+    pub pairing_hint: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mrp_retry_interval_idle: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]

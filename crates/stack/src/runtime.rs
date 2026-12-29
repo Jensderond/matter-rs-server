@@ -363,6 +363,7 @@ pub(crate) fn run_stack(
         &ctx.crypto,
         config.primary_interface.as_deref(),
         config.mdns_hostname.as_deref().unwrap_or(mdns::DEFAULT_HOSTNAME),
+        &ctx.adverts,
     );
 
     // Also degraded-not-dead: losing the resumption cache means a full CASE

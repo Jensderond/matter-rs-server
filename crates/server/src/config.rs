@@ -13,7 +13,7 @@ fn dirs_next_home() -> PathBuf {
 /// matterjs-server's booleans: a flag without a value is `true`, and the values
 /// are for the environment, where a flag cannot be left out.
 fn parse_bool(value: &str) -> Result<bool, String> {
-    match value.to_ascii_lowercase().as_str() {
+    match value.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Ok(true),
         "false" | "0" | "no" | "off" | "" => Ok(false),
         _ => Err("use true/false, 1/0, yes/no, or on/off".into()),
@@ -28,6 +28,7 @@ pub struct Config {
     #[arg(long, env = "PORT", default_value_t = 5580)]
     pub port: u16,
 
+    /// An IP address, or the name of an interface for all of its addresses.
     /// Repeatable, and (via `value_delimiter`) also comma-splittable within one
     /// occurrence — the latter is what lets `LISTEN_ADDRESS` carry more than one
     /// address, since env vars have no equivalent of repeating a flag.
@@ -42,6 +43,11 @@ pub struct Config {
 
     #[arg(long = "storage-path", env = "STORAGE_PATH", default_value_os_t = default_storage_path())]
     pub storage_path: PathBuf,
+
+    /// The storage directory of a matterjs-server. On the first start, its fabric
+    /// is imported into --storage-path; once that has a fabric this does nothing.
+    #[arg(long = "import-matterjs", env = "IMPORT_MATTERJS", value_name = "DIR")]
+    pub import_matterjs: Option<PathBuf>,
 
     #[arg(long = "vendorid", env = "VENDOR_ID", default_value_t = 0xFFF1)]
     pub vendor_id: u16,
@@ -113,6 +119,12 @@ pub struct Config {
           value_parser = clap::value_parser!(u16).range(1..))]
     pub thread_rest_probe_port: u16,
 
+    /// Give the time (and time zone) to nodes that keep one, when the clock of this
+    /// host is synchronized.
+    #[arg(long = "enable-time-sync", env = "ENABLE_TIME_SYNC", default_value_t = false,
+          num_args = 0..=1, default_missing_value = "true", value_parser = parse_bool)]
+    pub enable_time_sync: bool,
+
     // ---- accepted-but-ignored (out of scope in v1; see design spec) ----
     #[arg(long = "bluetooth-adapter", env = "BLUETOOTH_ADAPTER", hide = true)]
     pub bluetooth_adapter: Option<u32>,
@@ -122,6 +134,17 @@ pub struct Config {
     pub disable_dashboard: bool,
     #[arg(long = "production-mode", hide = true, default_value_t = false)]
     pub production_mode: bool,
+    #[arg(long = "disable-dcl-seed", env = "DISABLE_DCL_SEED", hide = true, default_value_t = false,
+          num_args = 0..=1, default_missing_value = "true", value_parser = parse_bool)]
+    pub disable_dcl_seed: bool,
+    #[arg(long = "disable-auto-subscription", env = "DISABLE_AUTO_SUBSCRIPTION", hide = true, default_value_t = false,
+          num_args = 0..=1, default_missing_value = "true", value_parser = parse_bool)]
+    pub disable_auto_subscription: bool,
+    // Strings, because an empty environment variable is an error for a path.
+    #[arg(long = "certificates-dir", env = "CERTIFICATES_DIR", hide = true)]
+    pub certificates_dir: Option<String>,
+    #[arg(long = "revocation-sets-dir", env = "REVOCATION_SETS_DIR", hide = true)]
+    pub revocation_sets_dir: Option<String>,
 }
 
 impl Config {
@@ -132,8 +155,23 @@ impl Config {
         if self.ble_proxy { ignored.push("--ble-proxy"); }
         if self.disable_dashboard { ignored.push("--disable-dashboard"); }
         if self.production_mode { ignored.push("--production-mode"); }
+        if self.disable_dcl_seed { ignored.push("--disable-dcl-seed"); }
         for flag in ignored {
             tracing::warn!("{flag} is not supported by matter-rs-server v1 and is ignored");
+        }
+        for (flag, value) in [
+            ("--certificates-dir", &self.certificates_dir),
+            ("--revocation-sets-dir", &self.revocation_sets_dir),
+        ] {
+            if value.as_ref().is_some_and(|dir| !dir.is_empty()) {
+                tracing::warn!(
+                    "{flag} is ignored: matter-rs-server does not check device attestation, so it \
+                     also accepts devices that are not certified or whose certificate was revoked"
+                );
+            }
+        }
+        if self.disable_auto_subscription {
+            tracing::warn!("--disable-auto-subscription is ignored: matter-rs-server always subscribes to every node");
         }
     }
 }
@@ -152,12 +190,18 @@ mod tests {
         "PORT",
         "LISTEN_ADDRESS",
         "STORAGE_PATH",
+        "IMPORT_MATTERJS",
         "VENDOR_ID",
         "FABRIC_ID",
         "LOG_LEVEL",
         "LOG_FILE",
         "PRIMARY_INTERFACE",
         "DEFAULT_FABRIC_LABEL",
+        "ENABLE_TIME_SYNC",
+        "DISABLE_DCL_SEED",
+        "DISABLE_AUTO_SUBSCRIPTION",
+        "CERTIFICATES_DIR",
+        "REVOCATION_SETS_DIR",
         "BLUETOOTH_ADAPTER",
         "BLE_PROXY",
         "CUSTOM_CLUSTER_POLL_INTERVAL",
@@ -227,9 +271,38 @@ mod tests {
                 "--ble-proxy",
                 "--disable-dashboard",
                 "--production-mode",
+                "--disable-dcl-seed",
+                "--disable-auto-subscription=yes",
+                "--certificates-dir", "/etc/paa",
+                "--revocation-sets-dir", "/etc/crl",
             ])
             .unwrap();
             assert!(c.ble_proxy); // captured, warned about at startup, never acted on
+            assert!(c.disable_dcl_seed && c.disable_auto_subscription);
+
+            // Nor may variables that a compose file leaves empty.
+            for var in ["DISABLE_DCL_SEED", "DISABLE_AUTO_SUBSCRIPTION", "CERTIFICATES_DIR", "REVOCATION_SETS_DIR"] {
+                std::env::set_var(var, "");
+            }
+            let c = Config::try_parse_from(["matter-rs-server"]).unwrap();
+            assert!(!c.disable_dcl_seed && !c.disable_auto_subscription);
+        });
+    }
+
+    #[test]
+    fn time_sync_is_switched_on_as_in_matterjs_server() {
+        with_clean_env(|| {
+            let enabled = |args: &[&str]| {
+                Config::try_parse_from([&["matter-rs-server"], args].concat()).map(|c| c.enable_time_sync)
+            };
+            assert!(!enabled(&[]).unwrap());
+            assert!(enabled(&["--enable-time-sync"]).unwrap());
+            assert!(!enabled(&["--enable-time-sync", "off", "--port", "1"]).unwrap());
+            assert!(enabled(&["--enable-time-sync=maybe"]).is_err());
+            for (value, expected) in [("1", true), ("true", true), ("0", false), ("", false)] {
+                std::env::set_var("ENABLE_TIME_SYNC", value);
+                assert_eq!(enabled(&[]).unwrap(), expected, "{value:?}");
+            }
         });
     }
 

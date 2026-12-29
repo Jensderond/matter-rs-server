@@ -2,24 +2,29 @@
 //! health check of a container, whose image has nothing else to ask with.
 
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use crate::config::Config;
+use crate::listen;
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Where the server configured by `config` can be reached from here.
 fn target(config: &Config) -> Result<SocketAddr, String> {
-    let ip = match config.listen_address.first() {
-        None => Ipv4Addr::LOCALHOST.into(),
-        Some(a) => match a.parse().map_err(|e| format!("--listen-address {a}: {e}"))? {
-            IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
-            IpAddr::V6(ip) if ip.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
-            ip => ip,
-        },
+    let given = listen::addresses(&config.listen_address).map_err(|e| format!("--listen-address: {e}"))?;
+    let Some(address) = given.first() else {
+        return Ok((Ipv4Addr::LOCALHOST, config.port).into());
     };
-    Ok(SocketAddr::new(ip, config.port))
+    let mut target = listen::socket_address(address, config.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("--listen-address {address}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("--listen-address {address} has no address"))?;
+    if target.ip().is_unspecified() {
+        target.set_ip(if target.is_ipv4() { Ipv4Addr::LOCALHOST.into() } else { Ipv6Addr::LOCALHOST.into() });
+    }
+    Ok(target)
 }
 
 /// The body of `GET /health`, or what went wrong.
@@ -67,6 +72,8 @@ mod tests {
         ] {
             assert_eq!(target(&config(listen)).unwrap().to_string(), expected);
         }
-        assert!(target(&config(&["eth0"])).is_err());
+        assert!(target(&config(&["not-an-interface.invalid"])).is_err());
+        let loopback = if_addrs::get_if_addrs().unwrap().into_iter().find(|i| i.is_loopback()).unwrap().name;
+        assert!(target(&config(&[&loopback])).unwrap().ip().is_loopback());
     }
 }

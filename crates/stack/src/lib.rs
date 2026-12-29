@@ -3,6 +3,7 @@
 //! through [`StackHandle`], which implements
 //! [`matter_rs_controller::stack_api::Stack`] over an mpsc channel.
 
+mod advert;
 pub mod border_routers;
 pub(crate) mod ctx;
 pub(crate) mod hosted;

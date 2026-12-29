@@ -7,7 +7,8 @@ use matter_rs_controller::dcl::{self, Dcl, DclOptions};
 use matter_rs_controller::ota::{Ota, OtaOptions};
 use matter_rs_controller::stack_api::{Stack, StackEvent};
 use matter_rs_controller::storage::{normalize_fabric_label, Storage};
-use matter_rs_server::{config::Config, health_check, http, logging};
+use matter_rs_controller::time_sync;
+use matter_rs_server::{config::Config, health_check, http, import, listen, logging};
 use socket2::{Domain, Protocol, Socket, Type};
 
 /// How long the Matter stack gets to establish (or load) the fabric identity
@@ -117,6 +118,12 @@ async fn main() {
         }
     }
 
+    if let Some(source) = &config.import_matterjs {
+        if let Err(e) = import::import_once(source, &config.storage_path) {
+            fatal(&e);
+        }
+    }
+
     let storage = match Storage::open(&config.storage_path) {
         Ok(s) => Arc::new(s),
         Err(e) => fatal(&format!("cannot open --storage-path {}: {e}", config.storage_path.display())),
@@ -201,8 +208,10 @@ async fn main() {
     // a shutdown with a non-zero exit.
     let (relay_tx, relay_rx) = tokio::sync::mpsc::unbounded_channel::<StackEvent>();
     let (died_tx, died_rx) = tokio::sync::oneshot::channel::<()>();
+    let (time_sync, time_sync_rx) = time_sync::channel(config.enable_time_sync);
     tokio::spawn(async move {
         while let Some(ev) = stack_events.recv().await {
+            time_sync.observe(&ev);
             // Only fails once the controller is gone, i.e. we are already
             // tearing down; there is nobody left to relay to either way.
             if relay_tx.send(ev).is_err() {
@@ -229,6 +238,9 @@ async fn main() {
         log_control,
         relay_rx,
     );
+    if let Some(rx) = time_sync_rx {
+        tokio::spawn(time_sync::run(controller.clone(), rx));
+    }
     if !config.disable_thread_diagnostics {
         let found = controller.enable_thread_diagnostics(config.thread_rest_probe_port);
         matter_rs_stack::border_routers::spawn(found, config.primary_interface.clone());
@@ -250,14 +262,19 @@ async fn main() {
     let router = http::build_router(state);
 
     // Bind each --listen-address (or all interfaces when none given).
-    let is_default_bind = config.listen_address.is_empty();
+    let listen_address = match listen::addresses(&config.listen_address) {
+        Ok(addresses) => addresses,
+        Err(e) => {
+            stack.shutdown().await;
+            fatal(&format!("cannot list the network interfaces for --listen-address: {e}"));
+        }
+    };
+    let is_default_bind = listen_address.is_empty();
     let addrs: Vec<String> = if is_default_bind {
         tracing::warn!("no --listen-address given; binding all interfaces");
         vec![format!("[::]:{}", config.port)]
     } else {
-        config.listen_address.iter().map(|a| {
-            if a.contains(':') { format!("[{}]:{}", a, config.port) } else { format!("{}:{}", a, config.port) }
-        }).collect()
+        listen_address.iter().map(|a| listen::socket_address(a, config.port)).collect()
     };
 
     let mut servers = tokio::task::JoinSet::new();

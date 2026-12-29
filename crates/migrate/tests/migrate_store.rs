@@ -561,6 +561,33 @@ fn an_imported_store_keeps_devices_paired_after_the_import() {
 }
 
 #[test]
+fn stored_credentials_migrate_and_the_report_names_no_secret() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let to = dst.path().join("matter-rs");
+    build_native(src.path(), Layout::PeersOnly, 4, |_| vec![]);
+    write_namespace(&src.path().join("config"), vec![("values".to_string(), json!({
+        "nextNodeId": 6,
+        "wifiSsid": "HomeNet", "wifiCredentials": "s3cret-pass",
+        "threadDataset": "5ec7e7",
+        "additionalWifiCredentials": [{"id": "garage", "ssid": "GarageNet", "credentials": "s3cret-too"}],
+        "additionalThreadCredentials": [{"id": "shed", "dataset": "s3cret, and not hex"}],
+    }))]);
+
+    let report = run(&Options { from: src.path().into(), to: to.clone(), write: true }).unwrap();
+    assert!(report.ok(), "{report}");
+    let cfg = Storage::open(&to).unwrap().load_config();
+    assert_eq!(cfg.next_node_id, 6);
+    assert_eq!(cfg.wifi_credentials["default"].password, "s3cret-pass");
+    assert_eq!(cfg.wifi_credentials["garage"].password, "s3cret-too");
+    assert_eq!(cfg.thread_datasets.into_iter().collect::<Vec<_>>(), [("default".into(), "5ec7e7".into())]);
+
+    let text = format!("{report} {report:?}");
+    assert!(text.contains("HomeNet") && text.contains("GarageNet") && text.contains("shed"), "{text}");
+    assert!(!text.contains("s3cret") && !text.contains("5ec7e7"), "secret leaked: {text}");
+}
+
+#[test]
 fn a_device_that_cannot_be_planned_fails_the_run_and_writes_nothing() {
     type Extra = fn(&Fixture) -> Vec<(String, Value)>;
     let cases: [(Extra, &str); 3] = [

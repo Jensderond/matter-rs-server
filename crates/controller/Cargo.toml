@@ -10,6 +10,10 @@ matter-rs-gen = { path = "../gen" }
 serde.workspace = true
 serde_json.workspace = true
 chrono = "0.4"
+# Time sync sends the offsets of the host's time zone. The database is compiled in,
+# because a container image often has none.
+chrono-tz = { version = "0.10", default-features = false }
+iana-time-zone = "0.1"
 base64 = "0.22"
 rand = "0.10"
 tracing.workspace = true
@@ -20,6 +24,9 @@ async-trait.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
 # The version rs-matter uses, so there is one copy in the binary.
 sha2 = "0.11"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["sync", "rt", "macros", "time", "test-util", "net"] }

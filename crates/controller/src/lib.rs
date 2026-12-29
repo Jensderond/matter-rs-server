@@ -14,6 +14,7 @@ pub mod real;
 pub mod thread;
 pub mod topology;
 pub mod commands;
+pub mod time_sync;
 pub mod vendors;
 pub mod custom_cluster_poller;
 pub mod test_nodes;

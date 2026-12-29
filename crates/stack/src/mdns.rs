@@ -22,6 +22,8 @@ use rs_matter::error::{Error, ErrorCode};
 use rs_matter::transport::network::{Ipv4Addr, Ipv6Addr};
 use rs_matter::Matter;
 
+use crate::advert::{Adverts, Tap};
+
 /// The hostname published in the A/AAAA records backing our mDNS services.
 ///
 /// Only ever seen by other Matter nodes resolving us, and a fixed string is what
@@ -68,11 +70,12 @@ pub(crate) async fn run<C: Crypto>(
     crypto: &C,
     iface: Option<&str>,
     hostname: &str,
+    adverts: &Adverts,
 ) {
     let mut delay = None;
     loop {
         let started = Instant::now();
-        let outcome = run_builtin_mdns(matter, crypto, iface, hostname).await;
+        let outcome = run_builtin_mdns(matter, crypto, iface, hostname, adverts).await;
         let next = retry_delay(delay, started.elapsed());
         delay = Some(next);
 
@@ -110,6 +113,7 @@ async fn run_builtin_mdns<C: Crypto>(
     crypto: C,
     iface: Option<&str>,
     hostname: &str,
+    adverts: &Adverts,
 ) -> Result<(), Error> {
     let all = if_addrs::get_if_addrs()
         .map_err(|e| iface_error(format!("enumerating network interfaces failed: {e}")))?;
@@ -165,7 +169,7 @@ async fn run_builtin_mdns<C: Crypto>(
     BuiltinMdns::new()
         .run(
             &socket,
-            &socket,
+            Tap { socket: &socket, adverts },
             &Host { hostname, ip: ipv4_addr, ipv6: &[ipv6_addr] },
             Some(ipv4_addr),
             has_ipv6.then_some(interface),
