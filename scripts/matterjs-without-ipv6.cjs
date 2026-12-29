@@ -5,8 +5,9 @@
 //
 // Every IPv6 socket is replaced with an IPv4 one. For the Matter port that is all
 // it takes, as matter.js serves IPv4 on that socket too. For mDNS it has an IPv4
-// socket already, so the IPv6 one becomes a dummy on a port of its own. Does
-// nothing where IPv6 exists.
+// socket already, so the IPv6 one becomes a dummy on a port of its own. Newer
+// versions have a second one for the Matter port as well, and say so by asking for a
+// socket that is IPv6 only. Does nothing where IPv6 exists.
 const dgram = require("node:dgram");
 const os = require("node:os");
 
@@ -26,7 +27,9 @@ if (!hasIpv6) {
         let dummy = false;
         socket.bind = (...args) => {
             const wanted = typeof args[0] === "object" ? args[0].port : args[0];
-            dummy = wanted === MDNS_PORT;
+            dummy = wanted === MDNS_PORT || base.ipv6Only === true;
+            // The IPv4 socket is opened on the port of this one.
+            if (dummy && wanted) socket.address = () => ({ address: "::", family: "IPv6", port: wanted });
             return bind.call(socket, dummy ? 0 : wanted, "0.0.0.0", callback(args));
         };
         const send = socket.send;
