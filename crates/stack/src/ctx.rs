@@ -22,6 +22,8 @@ use rs_matter::crypto::Crypto;
 use rs_matter::error::{Error, ErrorCode};
 use rs_matter::Matter;
 
+use crate::ble::Ble;
+
 /// Node-compatible wording: a failed commissioning attempt leaves the device's
 /// failsafe armed, and until it expires the device rejects everything with
 /// `Busy`. Users hit this constantly, so the message names the cause.
@@ -81,6 +83,8 @@ pub(crate) struct StackCtx<C: Crypto> {
     /// - `pending_reports`, or a report the old subscription left half-sent
     ///   sits forever, waiting for a final message that will never arrive.
     pub supervisors: RefCell<HashMap<u64, async_executor::Task<()>>>,
+    /// Only with `--ble-proxy` or `--bluetooth-adapter`.
+    pub ble: Option<Ble>,
 }
 
 impl<C: Crypto> StackCtx<C> {
@@ -90,6 +94,7 @@ impl<C: Crypto> StackCtx<C> {
         fab_idx: NonZeroU8,
         identity: ServerIdentity,
         events: tokio::sync::mpsc::UnboundedSender<StackEvent>,
+        ble: Option<Ble>,
     ) -> Self {
         Self {
             matter,
@@ -103,6 +108,7 @@ impl<C: Crypto> StackCtx<C> {
             pending_reports: RefCell::new(Default::default()),
             addrs: RefCell::new(HashMap::new()),
             supervisors: RefCell::new(HashMap::new()),
+            ble,
         }
     }
 

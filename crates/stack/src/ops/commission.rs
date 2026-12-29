@@ -9,6 +9,7 @@
 //! caller's patience.
 
 use core::future::Future;
+use core::num::NonZeroU8;
 use core::pin::pin;
 
 use embassy_futures::select::{select, Either};
@@ -25,7 +26,7 @@ use rs_matter::transport::network::Address;
 
 use crate::ctx::{map_err, StackCtx, COMMISSION_TIMEOUT_SECS};
 use crate::noc::NocGenerator;
-use crate::ops::{addr_to_string, commissioner, discovery, fabrics, ip_of};
+use crate::ops::{addr_to_string, bluetooth, commissioner, discovery, fabrics, ip_of};
 
 /// How long to wait for a commissionable advertisement. Generous because a
 /// device that has just been power-cycled may take seconds to start advertising,
@@ -37,13 +38,29 @@ const BROWSE_TIMEOUT: Duration = Duration::from_secs(30);
 /// this (`rs-matter-ref/rs-matter/src/pairing/qr.rs:426`).
 const QR_BUF_LEN: usize = 512;
 
+/// The device a request is about.
+enum Device {
+    Matching(CommissionableFilter),
+    At(Address),
+}
+
 pub(crate) async fn commission<C: Crypto>(
     ctx: &StackCtx<C>,
     req: CommissionRequest,
 ) -> Result<CommissionOutcome, StackError> {
-    // 1. Resolve the passcode and the addresses to run PASE against.
+    // 1. Resolve the passcode and, unless Bluetooth may find the device first, the
+    //    addresses to run PASE against.
     let mut qr_buf = [0u8; QR_BUF_LEN];
-    let (passcode, addrs) = resolve_target(ctx, &req.target, &mut qr_buf).await?;
+    let (passcode, device) = resolve_target(&req.target, &mut qr_buf)?;
+    let bluetooth = match (&device, &ctx.ble, &req.bluetooth) {
+        (Device::Matching(filter), Some(ble), Some(credentials)) => Some((filter, ble, credentials)),
+        _ => None,
+    };
+    let addrs = match &device {
+        _ if bluetooth.is_some() => vec![],
+        Device::Matching(filter) => find_on_network(ctx, filter).await?,
+        Device::At(addr) => vec![*addr],
+    };
 
     // 2. A NocGenerator over the persisted CA. RCAC-direct: the signer *is* the
     //    root key and the ICAC is empty, because matter.js rejects rs-matter's
@@ -72,17 +89,55 @@ pub(crate) async fn commission<C: Crypto>(
     )
     .map_err(map_err)?;
 
+    // 3. and 4. Get it onto our fabric.
+    let Commissioned { device_fabric_index, addr } = match bluetooth {
+        Some((filter, ble, credentials)) => {
+            let device = (passcode, filter);
+            // Boxed, as it is large, and would take up its space without Bluetooth too.
+            Box::pin(bluetooth::commission(ctx, ble, credentials, device, &mut noc_generator, req.node_id))
+                .await?
+        }
+        None => {
+            let pase = first_reachable(&addrs, |addr| {
+                commissioner::PaseSession::establish(ctx, addr, passcode)
+            });
+            over_network(ctx, pase, &mut noc_generator, req.node_id).await?
+        }
+    };
+
+    // 5. Name our fabric on the new node, so other administrators see it. Purely
+    //    cosmetic, and the node is already commissioned — never fail here.
+    fabrics::push_fabric_label(ctx, req.node_id, &req.fabric_label).await;
+
+    let address = addr_to_string(&addr);
+    // The address PASE succeeded on is the best `node_addresses` answer we have
+    // until the supervisor's first CASE session refreshes it.
+    ctx.addrs.borrow_mut().insert(req.node_id, vec![ip_of(&address)]);
+
+    Ok(CommissionOutcome { device_fabric_index: device_fabric_index.get(), address })
+}
+
+/// A device that is on our fabric now, and where.
+pub(super) struct Commissioned {
+    pub device_fabric_index: NonZeroU8,
+    pub addr: Address,
+}
+
+/// Both phases, for a device on the IP network. `pase` is within phase 1's budget.
+pub(super) async fn over_network<C: Crypto>(
+    ctx: &StackCtx<C>,
+    pase: impl Future<Output = Result<(commissioner::PaseSession, Address), Error>>,
+    noc_generator: &mut NocGenerator<'_>,
+    node_id: u64,
+) -> Result<Commissioned, StackError> {
     // 3. Phase 1 — ArmFailSafe .. AddNOC over PASE. The device's attestation is
     //    not verified: rs-matter has no PAA-chain verification path yet. Accepted
     //    v1 gap.
     let (_pase, device_fabric_index, addr) = {
         let fut = pin!(async {
-            let (pase, addr) = first_reachable(&addrs, |addr| {
-                commissioner::PaseSession::establish(ctx, addr, passcode)
-            })
-            .await?;
+            let (pase, addr) = pase.await?;
             let fabric_index =
-                commissioner::add_to_fabric(ctx, &pase, &mut noc_generator, req.node_id).await?;
+                commissioner::add_to_fabric(ctx, &pase, noc_generator, node_id).await?;
             // Kept open until commissioning is over, as CHIP does.
             Ok((pase, fabric_index, addr))
         });
@@ -113,7 +168,7 @@ pub(crate) async fn commission<C: Crypto>(
     //    has to name the real cause: the user's next action is a retry, which will
     //    hit `BUSY_MESSAGE` until the failsafe finishes rolling back.
     {
-        let fut = pin!(commissioner::complete_via_case(ctx, addr, req.node_id));
+        let fut = pin!(commissioner::complete_via_case(ctx, addr, node_id));
         let timeout = pin!(Timer::after(Duration::from_secs(COMMISSION_TIMEOUT_SECS)));
         match select(fut, timeout).await {
             Either::First(r) => r.map_err(map_err)?,
@@ -130,16 +185,7 @@ pub(crate) async fn commission<C: Crypto>(
         }
     }
 
-    // 5. Name our fabric on the new node, so other administrators see it. Purely
-    //    cosmetic, and the node is already commissioned — never fail here.
-    fabrics::push_fabric_label(ctx, req.node_id, &req.fabric_label).await;
-
-    let address = addr_to_string(&addr);
-    // The address PASE succeeded on is the best `node_addresses` answer we have
-    // until the supervisor's first CASE session refreshes it.
-    ctx.addrs.borrow_mut().insert(req.node_id, vec![ip_of(&address)]);
-
-    Ok(CommissionOutcome { device_fabric_index: device_fabric_index.get(), address })
+    Ok(Commissioned { device_fabric_index, addr })
 }
 
 /// Run `connect` against each of a device's `addrs` in turn, up to the first that
@@ -152,7 +198,7 @@ pub(crate) async fn commission<C: Crypto>(
 /// Only a `TxTimeout` moves on to the next: nothing we sent was acknowledged, which
 /// is also what a send the kernel refused ends in. Anything else came from the device
 /// (a wrong passcode, say) or concerns us, and would be no different elsewhere.
-async fn first_reachable<T, F>(
+pub(super) async fn first_reachable<T, F>(
     addrs: &[Address],
     mut connect: impl FnMut(Address) -> F,
 ) -> Result<(T, Address), Error>
@@ -173,14 +219,10 @@ where
     Err(last)
 }
 
-/// `(passcode, addresses)` for the PASE handshake, the addresses best first.
+/// The passcode for the PASE handshake, and the device to run it with.
 ///
 /// `qr_buf` is the caller's scratch because a parsed `QrPayload` borrows from it.
-async fn resolve_target<C: Crypto>(
-    ctx: &StackCtx<C>,
-    target: &PaseTarget,
-    qr_buf: &mut [u8],
-) -> Result<(u32, Vec<Address>), StackError> {
+fn resolve_target(target: &PaseTarget, qr_buf: &mut [u8]) -> Result<(u32, Device), StackError> {
     let (passcode, filter) = match target {
         PaseTarget::Code { code } => parse_pairing_code(code.trim(), qr_buf)?,
         PaseTarget::OnNetwork { passcode, long_discriminator, short_discriminator, vendor_id } => (
@@ -201,17 +243,25 @@ async fn resolve_target<C: Crypto>(
         ),
         // No discovery needed: the caller told us exactly where to knock.
         PaseTarget::Address { passcode, addr } => {
-            return Ok((*passcode, vec![parse_socket_addr(addr)?]))
+            return Ok((*passcode, Device::At(parse_socket_addr(addr)?)))
         }
     };
 
+    Ok((passcode, Device::Matching(filter)))
+}
+
+/// The addresses, best first, of the first device on the IP network to match.
+async fn find_on_network<C: Crypto>(
+    ctx: &StackCtx<C>,
+    filter: &CommissionableFilter,
+) -> Result<Vec<Address>, StackError> {
     // Through `browse_one` rather than the transport directly, so the wait for the
     // shared browse slot is bounded too — see its doc comment.
-    let (addrs, instance) = discovery::browse_one(ctx, &filter, BROWSE_TIMEOUT).await?;
+    let (addrs, instance) = discovery::browse_one(ctx, filter, BROWSE_TIMEOUT).await?;
     let all: Vec<String> = addrs.iter().map(addr_to_string).collect();
     tracing::info!("discovered commissionable {instance:016X} at {}", all.join(", "));
 
-    Ok((passcode, addrs))
+    Ok(addrs)
 }
 
 /// A `MT:` QR string or an 11-/21-digit manual pairing code -> the passcode plus

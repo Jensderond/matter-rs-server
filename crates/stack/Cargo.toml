@@ -24,6 +24,10 @@ async-trait.workspace = true
 tracing.workspace = true
 tokio = { version = "1", features = ["sync", "rt", "time"] }
 
+# `--bluetooth-adapter`: BlueZ, over D-Bus.
+[target.'cfg(target_os = "linux")'.dependencies]
+rs-matter = { version = "0.5.1", features = ["zbus"] }
+
 [dev-dependencies]
 serde.workspace = true
 tempfile = "3"
