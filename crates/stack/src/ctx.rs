@@ -67,6 +67,8 @@ pub(crate) struct StackCtx<C: Crypto> {
     pub pending_reports: RefCell<crate::reports::PendingReports>,
     /// node_id -> last known addresses ("ip" strings, most recent first)
     pub addrs: RefCell<HashMap<u64, Vec<String>>>,
+    /// The TXT records of commissionable devices, as heard by the mDNS socket.
+    pub adverts: crate::advert::Adverts,
     /// node_id -> supervisor task (dropping cancels).
     ///
     /// **Cleanup contract for `stop_supervisor`.** Dropping the task
@@ -102,6 +104,7 @@ impl<C: Crypto> StackCtx<C> {
             last_event: RefCell::new(HashMap::new()),
             pending_reports: RefCell::new(Default::default()),
             addrs: RefCell::new(HashMap::new()),
+            adverts: Default::default(),
             supervisors: RefCell::new(HashMap::new()),
         }
     }

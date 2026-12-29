@@ -13,7 +13,7 @@ use crate::addr::split_ip_port;
 use crate::api::CommandError;
 use crate::commands::{err, invalid, narrow, opt_str, opt_u64, opt_u64_strict, require_u64, stack_err};
 use crate::real::MatterController;
-use crate::stack_api::{CommissionRequest, PaseTarget};
+use crate::stack_api::{CommissionRequest, CommissionableTxt, PaseTarget};
 use crate::storage::{allocate_node_id, format_node_date, NodeRecord};
 
 /// A failed commission or its follow-up interview, as the client sees it.
@@ -193,24 +193,28 @@ pub async fn discover(c: &MatterController, _args: &Map<String, Value>) -> Resul
     let out: Vec<Value> = devices
         .into_iter()
         .map(|d| {
-            let (ip, port) = split_ip_port(&d.address);
+            let (addresses, ports): (Vec<String>, Vec<Option<u16>>) =
+                d.addresses.iter().map(|a| split_ip_port(a)).unzip();
+            // The browse asks for devices in commissioning mode only, so that much is
+            // known without the TXT record too. The other defaults are Node's.
+            let txt = d.txt.unwrap_or_else(|| CommissionableTxt { commissioning_mode: Some(1), ..Default::default() });
             serde_json::to_value(CommissionableNodeData {
                 instance_name: Some(d.instance_name),
                 host_name: "000000000000".into(),
-                port,
-                long_discriminator: None,
-                vendor_id: -1,
-                product_id: -1,
-                commissioning_mode: 1,
-                device_type: None,
-                device_name: None,
-                pairing_instruction: None,
-                pairing_hint: 0,
-                mrp_retry_interval_idle: None,
-                mrp_retry_interval_active: None,
-                supports_tcp: false,
-                addresses: vec![ip],
-                rotating_id: None,
+                port: ports.first().copied().flatten(),
+                long_discriminator: Some(txt.discriminator.unwrap_or(0)),
+                vendor_id: txt.vendor_id.map_or(-1, i32::from),
+                product_id: txt.product_id.map_or(-1, i32::from),
+                commissioning_mode: txt.commissioning_mode.unwrap_or(0),
+                device_type: Some(txt.device_type.unwrap_or(0)),
+                device_name: Some(txt.device_name.unwrap_or_default()),
+                pairing_instruction: Some(txt.pairing_instruction.unwrap_or_default()),
+                pairing_hint: txt.pairing_hint.map_or(-1, i64::from),
+                mrp_retry_interval_idle: txt.session_idle_interval_ms,
+                mrp_retry_interval_active: txt.session_active_interval_ms,
+                supports_tcp: txt.tcp_server,
+                addresses,
+                rotating_id: Some(txt.rotating_id.unwrap_or_default()),
             })
             .unwrap()
         })
@@ -456,13 +460,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discover_maps_defaults() {
+    async fn discover_reports_what_the_device_advertises() {
+        use crate::stack_api::{CommissionableTxt, DiscoveredDevice};
         let r = rig();
-        *r.stack.browse_response.lock().unwrap() = Some(Ok(vec![crate::stack_api::DiscoveredDevice {
-            instance_name: "A5F15790B69D73D9".into(), address: "192.168.1.61:5540".into() }]));
+        *r.stack.browse_response.lock().unwrap() = Some(Ok(vec![
+            DiscoveredDevice {
+                instance_name: "A5F15790B69D73D9".into(),
+                addresses: vec!["192.168.1.61:5540".into(), "[fd12::5]:5540".into()],
+                txt: Some(CommissionableTxt {
+                    discriminator: Some(3840), commissioning_mode: Some(2),
+                    vendor_id: Some(65521), product_id: Some(32769),
+                    device_type: Some(256), device_name: Some("Hall light".into()),
+                    rotating_id: Some("0A1B".into()), pairing_hint: Some(33),
+                    pairing_instruction: Some("Hold 5s".into()),
+                    session_idle_interval_ms: Some(500), session_active_interval_ms: Some(300),
+                    tcp_server: true,
+                }),
+            },
+            DiscoveredDevice { instance_name: "B".into(), addresses: vec!["192.168.1.62:5540".into()], txt: None },
+        ]));
         let v = call(&r, "discover_commissionable_nodes", json!({})).await.unwrap();
-        assert_eq!(v[0]["host_name"], "000000000000");
-        assert_eq!(v[0]["vendor_id"], -1);
-        assert_eq!(v[0]["addresses"], json!(["192.168.1.61"]));
+        assert_eq!(v[0], json!({
+            "instance_name": "A5F15790B69D73D9", "host_name": "000000000000", "port": 5540,
+            "long_discriminator": 3840, "vendor_id": 65521, "product_id": 32769,
+            "commissioning_mode": 2, "device_type": 256, "device_name": "Hall light",
+            "pairing_instruction": "Hold 5s", "pairing_hint": 33,
+            "mrp_retry_interval_idle": 500, "mrp_retry_interval_active": 300,
+            "supports_tcp": true, "addresses": ["192.168.1.61", "fd12::5"], "rotating_id": "0A1B",
+        }));
+        // Without the record, matterjs-server's values for a field that is missing.
+        assert_eq!(v[1], json!({
+            "instance_name": "B", "host_name": "000000000000", "port": 5540,
+            "long_discriminator": 0, "vendor_id": -1, "product_id": -1,
+            "commissioning_mode": 1, "device_type": 0, "device_name": "",
+            "pairing_instruction": "", "pairing_hint": -1,
+            "supports_tcp": false, "addresses": ["192.168.1.62"], "rotating_id": "",
+        }));
     }
 }
