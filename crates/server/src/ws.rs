@@ -47,8 +47,8 @@ use crate::http::AppState;
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Commands of one connection that may be talking to devices at the same time;
-/// the rest wait for a free slot. Half of rs-matter's session table
-/// (`max-sessions-32` in `crates/stack`), because every unreachable node a
+/// the rest wait for a free slot. A quarter of rs-matter's session table
+/// (`max-sessions-64` in `crates/stack`), because every unreachable node a
 /// command tries to resolve claims a session next to the ones the supervisors
 /// already hold.
 const MAX_IN_FLIGHT: usize = 16;
