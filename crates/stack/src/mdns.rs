@@ -42,12 +42,12 @@ pub(crate) const DEFAULT_HOSTNAME: &str = "matter-rs-server";
 
 /// The interface addresses mDNS binds and advertises on.
 #[derive(Debug)]
-struct Iface {
+pub(crate) struct Iface {
     /// Interface name, for logging only.
-    name: String,
-    ipv4: std::net::Ipv4Addr,
+    pub(crate) name: String,
+    pub(crate) ipv4: std::net::Ipv4Addr,
     ipv6: std::net::Ipv6Addr,
-    index: u32,
+    pub(crate) index: u32,
 }
 
 /// Delay before the first new attempt, doubled for every further failure in a row.
@@ -198,7 +198,7 @@ fn is_unicast_link_local(ip: std::net::Ipv6Addr) -> bool {
 ///
 /// Takes the interface list rather than calling `get_if_addrs` so the choice is
 /// testable without a network.
-fn select_interface(all: &[if_addrs::Interface], forced: Option<&str>) -> Result<Iface, Error> {
+pub(crate) fn select_interface(all: &[if_addrs::Interface], forced: Option<&str>) -> Result<Iface, Error> {
     if let Some(forced) = forced {
         let v4 = all.iter().find_map(|ia| match ia.addr {
             if_addrs::IfAddr::V4(ref v4) if ia.name == forced => Some((v4.ip, ia.index.unwrap_or(0))),
