@@ -35,13 +35,14 @@ use matter_rs_controller::stack_api::{
 };
 use matter_rs_controller::stack_api::AttributePathSpec;
 
+use rs_matter::bdx::PROTO_ID_BDX;
 use rs_matter::crypto::{default_crypto, Crypto};
 use rs_matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT, TEST_DEV_COMM, TEST_DEV_DET};
-use rs_matter::dm::{EmptyHandler, Node};
 use rs_matter::error::{Error, ErrorCode};
-use rs_matter::im::{InteractionModel, InteractionModelState};
+use rs_matter::im::{InteractionModel, InteractionModelState, PROTO_ID_INTERACTION_MODEL};
 use rs_matter::persist::DirKvBlobStore;
-use rs_matter::respond::Responder;
+use rs_matter::respond::{ChainedExchangeHandler, Responder};
+use rs_matter::sc::SecureChannel;
 use rs_matter::transport::network::NoNetwork;
 use rs_matter::transport::MatterBuffers;
 use rs_matter::utils::init::InitMaybeUninit;
@@ -55,7 +56,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::ctx::StackCtx;
 use crate::reports::{PendingReports, ReportSink};
-use crate::{identity, mdns, ops, supervisor, ReadyInfo, StackConfig};
+use crate::{hosted, identity, mdns, ops, supervisor, ReadyInfo, StackConfig};
 
 /// The reply half of a request. A dropped sender means the caller gave up (its
 /// WS connection closed, say), which is normal and never an error here.
@@ -188,7 +189,7 @@ static STACK_CLAIMED: AtomicBool = AtomicBool::new(false);
 /// panic in the body of the stack thread would kill the stack with no diagnosis
 /// reaching the caller.
 #[allow(clippy::type_complexity)]
-fn claim_statics() -> Option<(
+fn claim_statics(port: u16) -> Option<(
     &'static Matter<'static>,
     &'static ImBuffers,
     &'static InteractionModelState,
@@ -209,8 +210,8 @@ fn claim_statics() -> Option<(
         &TEST_DEV_DET,
         TEST_DEV_COMM,
         &TEST_DEV_ATT,
-        // Local port 0: kernel-picked, matching the ephemeral socket below.
-        0,
+        // Announced over mDNS, where devices look up the OTA provider in `hosted`.
+        port,
     ));
     let buffers = IM_BUFFERS.try_uninit()?.init_with(ImBuffers::init());
     let im_state = IM_STATE.try_init(InteractionModelState::new())?;
@@ -225,11 +226,6 @@ pub(crate) fn run_stack(
     ready: oneshot::Sender<Result<ReadyInfo, String>>,
     rx: mpsc::UnboundedReceiver<StackRequest>,
 ) {
-    let Some((matter, buffers, im_state)) = claim_statics() else {
-        let _ = ready.send(Err(SECOND_STACK_MESSAGE.to_string()));
-        return;
-    };
-
     let socket = match create_dual_stack_socket() {
         Ok(s) => s,
         Err(e) => {
@@ -237,12 +233,23 @@ pub(crate) fn run_stack(
             return;
         }
     };
-    match socket.get_ref().local_addr() {
-        Ok(addr) => tracing::info!("Matter transport bound on {addr}"),
-        // Purely informational; a socket we just bound and cannot name is still
-        // a working socket.
-        Err(e) => tracing::debug!("could not read the local socket address: {e}"),
-    }
+    let port = match socket.get_ref().local_addr() {
+        Ok(addr) => {
+            tracing::info!("Matter transport bound on {addr}");
+            addr.port()
+        }
+        // A socket we just bound and cannot name is still a working socket for
+        // everything but devices that connect to us.
+        Err(e) => {
+            tracing::debug!("could not read the local socket address: {e}");
+            0
+        }
+    };
+
+    let Some((matter, buffers, im_state)) = claim_statics(port) else {
+        let _ = ready.send(Err(SECOND_STACK_MESSAGE.to_string()));
+        return;
+    };
 
     let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
 
@@ -276,6 +283,12 @@ pub(crate) fn run_stack(
         }
     };
 
+    if config.ota.is_some() {
+        if let Err(e) = hosted::grant_access(matter, fab_idx) {
+            tracing::warn!("devices cannot fetch firmware updates: Error::{e}");
+        }
+    }
+
     // The ready handshake, answered before the executor exists — so nothing
     // below, and in particular not the built-in mDNS runner (which may take a
     // while to bind, or fail outright), can delay or block it.
@@ -286,19 +299,30 @@ pub(crate) fn run_stack(
 
     let ctx = Rc::new(StackCtx::new(matter, crypto, fab_idx, identity, events));
 
-    // The controller's own data model: no clusters served (empty node), it only
-    // consumes reports. Construction mirrors
+    // Construction mirrors
     // `rs-matter-ref/rs-matter/tests/im/subscription_reboot.rs:286-298`.
     let im = InteractionModel::new_with_reports(
         matter,
         &ctx.crypto,
         buffers,
-        (Node::new(&[]), EmptyHandler),
+        hosted::data_model(matter, config.ota.clone()),
         matter.kv(kv.clone()),
         ReportSink(ctx.clone()),
         im_state,
     );
-    let responder = Responder::new_default(&im);
+    // `Responder::new_default` plus the firmware downloads.
+    let download_buffers = hosted::DownloadBuffers::new();
+    let responder = Responder::new(
+        "Responder",
+        ChainedExchangeHandler::new(
+            PROTO_ID_INTERACTION_MODEL,
+            &im,
+            SecureChannel::new(im.matter(), im.crypto(), &im),
+        )
+        .chain(PROTO_ID_BDX, hosted::downloads(&download_buffers, config.ota.clone())),
+        matter,
+        0,
+    );
 
     let ex = async_executor::LocalExecutor::new();
 
@@ -605,7 +629,7 @@ async fn handle_request<C: Crypto>(ctx: Rc<StackCtx<C>>, req: StackRequest) {
 /// Dual-stack UDP socket on an ephemeral port.
 ///
 /// An IPv6 socket with `only_v6` off, so one socket serves both families, on a
-/// kernel-picked port to match `Matter::init`'s `port = 0`. A kernel without IPv6
+/// kernel-picked port, which `run_stack` passes on to `Matter::init`. A kernel without IPv6
 /// (`ipv6.disable=1`, some containers) gets an IPv4 socket: that still reaches
 /// Wi-Fi and Ethernet devices, which is better than not starting.
 fn create_dual_stack_socket() -> Result<async_io::Async<UdpSocket>, Error> {

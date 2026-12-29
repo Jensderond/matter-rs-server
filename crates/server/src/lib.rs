@@ -3,6 +3,7 @@ pub mod health_check;
 pub mod http;
 pub mod logging;
 pub mod origin;
+pub mod ota_upload;
 pub mod ws;
 
 /// Test-only, crate-wide lock over process-environment access.

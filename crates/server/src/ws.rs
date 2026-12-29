@@ -26,13 +26,14 @@
 //!    the connection, regardless of listening state.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{State, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Extension, State, WebSocketUpgrade};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{FutureExt, SinkExt};
@@ -61,7 +62,10 @@ const MAX_IN_FLIGHT: usize = 16;
 /// commands, so a server that stops reading also stops answering those.
 const MAX_PENDING: usize = 1024;
 
-pub async fn ws_upgrade(headers: HeaderMap, State(state): State<AppState>, ws: WebSocketUpgrade) -> Response {
+pub async fn ws_upgrade(
+    headers: HeaderMap, peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    State(state): State<AppState>, ws: WebSocketUpgrade,
+) -> Response {
     if !crate::origin::is_allowed(&headers, &state.allowed_origins) {
         tracing::warn!(
             "refused a WebSocket connection from a web page at {:?}; see --allowed-origin if it is yours",
@@ -69,7 +73,8 @@ pub async fn ws_upgrade(headers: HeaderMap, State(state): State<AppState>, ws: W
         );
         return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
     }
-    ws.on_upgrade(move |socket| handle_connection(socket, state))
+    let peer = peer.map(|Extension(info)| info.0.ip());
+    ws.on_upgrade(move |socket| handle_connection(socket, state, peer))
 }
 
 /// How often to ping a client. Without traffic a proxy closes the connection, some of
@@ -79,7 +84,7 @@ const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// How many pings may go unanswered before the client counts as gone.
 const MAX_UNANSWERED_PINGS: u32 = 3;
 
-async fn handle_connection(mut socket: WebSocket, state: AppState) {
+async fn handle_connection(mut socket: WebSocket, state: AppState, peer: Option<IpAddr>) {
     let conn = ConnId(NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed));
 
     // Guard: connection_closed fires on every exit path, including panics.
@@ -93,6 +98,7 @@ async fn handle_connection(mut socket: WebSocket, state: AppState) {
         }
     }
     let _close_guard = CloseGuard { controller: state.controller.clone(), conn };
+    state.controller.connection_opened(conn, peer);
 
     // 1. Unsolicited, bare server_info (matterjs-server behavior).
     let info = state.controller.server_info();
@@ -267,7 +273,7 @@ fn schedule(cmd: &CommandMessage) -> Schedule {
         "start_listening" | "server_info" | "get_nodes" | "get_node" | "diagnostics"
         | "set_wifi_credentials" | "set_thread_dataset" | "remove_wifi_credentials"
         | "remove_thread_dataset" | "get_all_credentials" | "get_fabric_label"
-        | "get_vendor_names" | "get_loglevel" | "set_loglevel" | "import_test_node"
+        | "get_loglevel" | "set_loglevel" | "import_test_node"
         | "parse_onboarding_payload" => Schedule::Inline,
 
         "device_command" | "batched_device_commands" | "read_attribute" | "read"

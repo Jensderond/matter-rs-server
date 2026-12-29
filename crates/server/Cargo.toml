@@ -35,5 +35,7 @@ async-trait.workspace = true
 # crate in the graph, but this one is test-only (a WS client, not the server's
 # own implementation), so the duplication is accepted rather than chased.
 tokio-tungstenite = "0.24"
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
 tempfile = "3"
+base64 = "0.22"
+sha2 = "0.11"

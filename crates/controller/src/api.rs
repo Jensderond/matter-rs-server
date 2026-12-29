@@ -24,10 +24,15 @@ pub trait Controller: Send + Sync + 'static {
     fn server_info(&self) -> ServerInfoMessage;
     fn node_count(&self) -> usize;
     async fn handle_command(&self, conn: ConnId, cmd: &CommandMessage) -> Result<serde_json::Value, CommandError>;
+    /// Called when a connection opens, with the address it comes from if known.
+    /// Default no-op.
+    fn connection_opened(&self, _conn: ConnId, _peer: Option<std::net::IpAddr>) {}
     /// Called when a connection closes (any reason), and again after each of its
     /// commands that was still running at that point, so it must be idempotent.
     /// Default no-op.
     fn connection_closed(&self, _conn: ConnId) {}
+    /// The firmware updates service, for `POST /ota-upload`. `None` when disabled.
+    fn ota(&self) -> Option<std::sync::Arc<crate::ota::Ota>> { None }
     /// Subscribes to the controller's event broadcast stream.
     ///
     /// Implementations must own their broadcast `Sender` for the entire

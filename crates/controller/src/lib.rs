@@ -13,5 +13,7 @@ pub mod commands;
 pub mod vendors;
 pub mod custom_cluster_poller;
 pub mod test_nodes;
+pub mod dcl;
+pub mod ota;
 
 pub(crate) mod lock;

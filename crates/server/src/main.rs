@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use clap::Parser;
 
+use matter_rs_controller::dcl::{self, Dcl, DclOptions};
+use matter_rs_controller::ota::{Ota, OtaOptions};
 use matter_rs_controller::stack_api::{Stack, StackEvent};
 use matter_rs_controller::storage::{normalize_fabric_label, Storage};
 use matter_rs_server::{config::Config, health_check, http, logging};
@@ -142,6 +144,22 @@ async fn main() {
         None => storage.load_config().fabric_label,
     };
 
+    // The ledgers' addresses can be replaced for tests, with the names matter.js uses.
+    let dcl_url = |var: &str, default: &str| std::env::var(var).ok().filter(|u| !u.is_empty())
+        .unwrap_or_else(|| default.to_string());
+    let dcl = Arc::new(Dcl::new(DclOptions {
+        main_url: dcl_url("MATTER_DCL_PRODUCTIONURL", dcl::MAIN_NET_URL),
+        test_url: config.enable_test_net_dcl.then(|| dcl_url("MATTER_DCL_TESTURL", dcl::TEST_NET_URL)),
+        offline: config.dcl_offline,
+    }));
+    let ota = (!config.disable_ota).then(|| Arc::new(Ota::new(dcl.clone(), OtaOptions {
+        store: config.storage_path.join("ota"),
+        staging: config.ota_provider_dir.as_ref().unwrap_or(&config.storage_path).join("ota-uploads"),
+        provider_dir: config.ota_provider_dir.clone(),
+        upload_max_in_flight: config.ota_upload_max_in_flight as usize,
+        upload_max_size: u64::from(config.ota_upload_max_size_mb) * 1024 * 1024,
+    })));
+
     let (stack, mut stack_events, ready) = matter_rs_stack::spawn(matter_rs_stack::StackConfig {
         storage: storage.clone(),
         fabric_id: config.fabric_id,
@@ -150,6 +168,7 @@ async fn main() {
         primary_interface: config.primary_interface.clone(),
         // For test runs only, hence an environment variable and not a flag.
         mdns_hostname: std::env::var("MRS_MDNS_HOSTNAME").ok().filter(|h| !h.is_empty()),
+        ota: ota.as_ref().map(|ota| ota.offers.clone()),
     });
 
     // Three distinct failure modes, all fatal, none of them "still starting":
@@ -212,6 +231,11 @@ async fn main() {
     );
 
     controller.spawn_custom_cluster_poller(Duration::from_secs(config.custom_cluster_poll_interval));
+    controller.set_updates(dcl, ota.clone());
+    if let Some(ota) = ota {
+        // Not awaited: importing images takes a while and nothing depends on it.
+        tokio::task::spawn_blocking(move || ota.start_up());
+    }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let state = http::AppState {
@@ -254,7 +278,8 @@ async fn main() {
             Ok(bound) => println!("listening on {bound}"),
             Err(e) => tracing::warn!("bound {addr} but could not read it back: {e}"),
         }
-        let router = router.clone();
+        // With the client's address, which a firmware upload is bound to.
+        let router = router.clone().into_make_service_with_connect_info::<std::net::SocketAddr>();
         let mut rx = shutdown_tx.subscribe();
         servers.spawn(async move {
             if let Err(e) = axum::serve(listener, router)

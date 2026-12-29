@@ -317,7 +317,7 @@ mod tests {
         assert_eq!(call(&r, "get_node_ip_addresses", on(json!({}))).await.unwrap()[1], "0000:1111:2222:3333:4444");
         assert_eq!(call(&r, "get_icd_state", on(json!({}))).await.unwrap_err().details,
                    "ICD commands are not supported for test nodes");
-        for command in ["open_commissioning_window", "get_matter_fabrics", "check_node_update"] {
+        for command in ["open_commissioning_window", "get_matter_fabrics"] {
             let e = call(&r, command, on(json!({}))).await.unwrap_err();
             assert_eq!(e.details, format!("Node {FIRST} does not exist"), "{command}");
         }

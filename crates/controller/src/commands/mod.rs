@@ -9,6 +9,7 @@ pub mod onboarding;
 pub mod raw_interaction;
 pub mod atomic_write;
 pub mod nodes;
+pub mod ota;
 
 use serde_json::{Map, Value};
 

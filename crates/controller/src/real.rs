@@ -2,7 +2,7 @@
 //! Dispatch lives here; per-family handlers live in crate::commands::*.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use matter_rs_wire::envelope::{CommandMessage, EventMessage};
 use matter_rs_wire::error::ServerErrorCode;
@@ -12,8 +12,10 @@ use tokio::sync::{broadcast, mpsc};
 
 use crate::api::{CommandError, ConnId, Controller};
 use crate::commands;
+use crate::dcl::Dcl;
 use crate::lock::lock;
 use crate::node_manager::NodeManager;
+use crate::ota::Ota;
 use crate::registry::Registry;
 use crate::stack_api::{Stack, StackEvent};
 use crate::storage::{ConfigData, ServerIdentity, Storage};
@@ -45,6 +47,7 @@ pub struct MatterController {
     pub(crate) log: Arc<dyn LogLevels>,
     pub(crate) test_nodes: TestNodes,
     pub(crate) atomic_writes: commands::atomic_write::OpenWrites,
+    updates: OnceLock<(Arc<Dcl>, Option<Arc<Ota>>)>,
 }
 
 impl MatterController {
@@ -73,6 +76,7 @@ impl MatterController {
             events, history, label_locked, label_owner: Mutex::new(None), log,
             test_nodes: TestNodes::default(),
             atomic_writes: Default::default(),
+            updates: OnceLock::new(),
         });
 
         // Kick off supervisors for every already-commissioned node.
@@ -85,6 +89,13 @@ impl MatterController {
 
         ctrl
     }
+
+    /// Connects the controller to the ledger and, unless `--disable-ota`, enables
+    /// firmware updates. Until then it does without both.
+    pub fn set_updates(&self, dcl: Arc<Dcl>, ota: Option<Arc<Ota>>) {
+        let _ = self.updates.set((dcl, ota));
+    }
+    pub(crate) fn dcl(&self) -> Option<&Dcl> { self.updates.get().map(|(dcl, _)| &**dcl) }
 
     pub(crate) fn config_snapshot(&self) -> ConfigData { lock(&self.config).clone() }
 
@@ -205,8 +216,9 @@ impl Controller for MatterController {
             "set_loglevel" => commands::misc::set_loglevel(self, args).await,
             "get_icd_state" | "register_icd" | "unregister_icd" => commands::misc::icd_state(self, args).await,
             "resync_icd" => commands::misc::resync_icd(self, args).await,
-            "check_node_update" => commands::misc::check_node_update(self, args).await,
-            "update_node" => commands::misc::update_node(self, args).await,
+            "check_node_update" => commands::ota::check_node_update(self, args).await,
+            "update_node" => commands::ota::update_node(self, args).await,
+            "initiate_ota_upload" => commands::ota::initiate_ota_upload(self, conn).await,
             // The catch-all stays last.
             other => Err(CommandError::new(
                 ServerErrorCode::InvalidCommand, format!("Unknown command: {other}"))),
@@ -216,7 +228,14 @@ impl Controller for MatterController {
     fn connection_closed(&self, conn: ConnId) {
         let mut owner = lock(&self.label_owner);
         if *owner == Some(conn) { *owner = None; }
+        if let Some(ota) = self.ota() { ota.uploads.connection_closed(conn); }
     }
+
+    fn connection_opened(&self, conn: ConnId, peer: Option<std::net::IpAddr>) {
+        if let Some((ota, peer)) = self.ota().zip(peer) { ota.uploads.connection_opened(conn, peer); }
+    }
+
+    fn ota(&self) -> Option<Arc<Ota>> { self.updates.get().and_then(|(_, ota)| ota.clone()) }
 
     fn subscribe_events(&self) -> broadcast::Receiver<EventMessage> { self.events.subscribe() }
 }

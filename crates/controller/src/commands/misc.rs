@@ -1,23 +1,20 @@
-//! Vendor names, loglevel get/set, and the honest ICD/OTA stubs.
+//! Vendor names, loglevel get/set, and the honest ICD stubs.
 //!
-//! ICD (Intermittently Connected Device) support and OTA (over-the-air)
-//! update support are not implemented by this controller. Rather than
-//! silently no-op or fake success, these handlers report their true state:
-//! ICD queries return "not registered / not supported", and `update_node`
-//! fails with an explicit "OTA is disabled" error. This keeps the 31-command
-//! surface fully routed (never falling through to "Unknown command") while
+//! ICD (Intermittently Connected Device) support is not implemented by this
+//! controller. Rather than silently no-op or fake success, these handlers
+//! report their true state: ICD queries return "not registered / not
+//! supported". This keeps the 31-command surface fully routed (never falling through to "Unknown command") while
 //! being honest about what isn't backed by real functionality.
 
 use serde_json::{json, Map, Value};
 
-use matter_rs_wire::error::ServerErrorCode;
 use matter_rs_wire::node::IcdState;
 
 use crate::api::CommandError;
-use crate::commands::{err, require_u64};
+use crate::commands::require_u64;
 use crate::real::MatterController;
 
-pub async fn get_vendor_names(_c: &MatterController, args: &Map<String, Value>) -> Result<Value, CommandError> {
+pub async fn get_vendor_names(c: &MatterController, args: &Map<String, Value>) -> Result<Value, CommandError> {
     let filter: Option<Vec<u64>> = args.get("filter_vendors")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_u64).collect());
@@ -26,6 +23,15 @@ pub async fn get_vendor_names(_c: &MatterController, args: &Map<String, Value>) 
         if filter.as_ref().is_none_or(|f| f.contains(&(*id as u64))) {
             out.insert(id.to_string(), json!(name));
         }
+    }
+    // The table is as old as this build. Only ask the ledger about ids a client
+    // wants to know, not for the whole list.
+    let unknown: Vec<u16> = filter.into_iter().flatten()
+        .filter_map(|id| u16::try_from(id).ok())
+        .filter(|id| !out.contains_key(&id.to_string()))
+        .collect();
+    if let Some(dcl) = c.dcl().filter(|_| !unknown.is_empty()) {
+        for (id, name) in dcl.vendor_names(&unknown).await { out.insert(id.to_string(), json!(name)); }
     }
     Ok(Value::Object(out))
 }
@@ -51,18 +57,6 @@ pub async fn resync_icd(c: &MatterController, args: &Map<String, Value>) -> Resu
     let node_id = require_u64(args, "node_id")?;
     c.ensure_node(node_id)?;
     Ok(Value::Null)
-}
-
-pub async fn check_node_update(c: &MatterController, args: &Map<String, Value>) -> Result<Value, CommandError> {
-    let node_id = require_u64(args, "node_id")?;
-    c.ensure_node(node_id)?;
-    Ok(Value::Null)
-}
-
-pub async fn update_node(c: &MatterController, args: &Map<String, Value>) -> Result<Value, CommandError> {
-    let node_id = require_u64(args, "node_id")?;
-    c.ensure_node(node_id)?;
-    Err(err(ServerErrorCode::UpdateError, "OTA is disabled"))
 }
 
 #[cfg(test)]
@@ -106,16 +100,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ota_stubs() {
-        let r = rig_with_nodes(vec![node_record(5)]);
-        let v = call(&r, "check_node_update", json!({"node_id": 5})).await.unwrap();
-        assert_eq!(v, serde_json::Value::Null);
-        let e = call(&r, "update_node", json!({"node_id": 5, "software_version": 2})).await.unwrap_err();
-        assert_eq!(e.code.code(), 11);
-        assert_eq!(e.details, "OTA is disabled");
-    }
-
-    #[tokio::test]
     async fn all_31_commands_are_dispatched() {
         // The full v1 surface: every command must be routed (i.e. NOT hit the
         // "Unknown command" fallback), whatever its result is.
@@ -143,7 +127,7 @@ mod tests {
         }
         // and the honest-stub / gated set:
         for name in ["get_icd_state", "register_icd", "unregister_icd", "resync_icd",
-                     "check_node_update", "update_node", "import_test_node"] {
+                     "check_node_update", "update_node", "import_test_node", "initiate_ota_upload"] {
             let e = call(&r, name, json!({"node_id": 1})).await.unwrap_err();
             assert!(!e.details.starts_with("Unknown command"), "{name}");
         }

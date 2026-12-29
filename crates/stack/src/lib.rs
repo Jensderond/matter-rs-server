@@ -4,6 +4,7 @@
 //! [`matter_rs_controller::stack_api::Stack`] over an mpsc channel.
 
 pub(crate) mod ctx;
+pub(crate) mod hosted;
 pub mod identity;
 pub(crate) mod mdns;
 pub mod migration;
@@ -26,6 +27,7 @@ use matter_rs_controller::stack_api::{
     AttributePathSpec, CommissionOutcome, CommissionRequest, DeviceFabric, DiscoveredDevice, Stack,
     StackError, StackErrorKind, StackEvent, WindowInfo,
 };
+use matter_rs_controller::ota::offers::Offers;
 use matter_rs_controller::storage::{ServerIdentity, Storage};
 
 use serde_json::Value;
@@ -52,6 +54,8 @@ pub struct StackConfig {
     /// The hostname to announce over mDNS instead of `matter-rs-server`. For test
     /// runs, so that they do not claim the production server's name on the LAN.
     pub mdns_hostname: Option<String>,
+    /// The firmware images on offer. `None` (`--disable-ota`) hosts no OTA provider.
+    pub ota: Option<Arc<Offers>>,
 }
 
 /// What the caller needs before it starts serving: the identity Home Assistant

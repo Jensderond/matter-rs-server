@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{any, get};
 use axum::{Json, Router};
 
 use matter_rs_controller::api::Controller;
@@ -20,6 +20,9 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health).fallback(method_not_allowed))
         .route("/ws", get(crate::ws::ws_upgrade))
+        .route("/ota-upload", any(crate::ota_upload::upload))
+        .route("/ota-upload/", any(crate::ota_upload::upload))
+        .route("/ota-upload/{*id}", any(crate::ota_upload::upload))
         .with_state(state)
 }
 
