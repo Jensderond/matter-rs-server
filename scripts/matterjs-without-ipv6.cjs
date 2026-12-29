@@ -4,7 +4,9 @@
 //   NODE_OPTIONS="--require $PWD/scripts/matterjs-without-ipv6.cjs" npx -y -p @matter/examples matter-device
 //
 // Every IPv6 socket is replaced with an IPv4 one. For the Matter port that is all
-// it takes, as matter.js serves IPv4 on that socket too. For mDNS it has an IPv4
+// it takes, as older matter.js serves IPv4 on that socket too. Newer ones open an
+// IPv4 socket next to it: the two then share the port, and Linux delivers to the
+// one bound last, which is the real one. For mDNS it has an IPv4
 // socket already, so the IPv6 one becomes a dummy on a port of its own. Does
 // nothing where IPv6 exists.
 const dgram = require("node:dgram");
@@ -16,9 +18,9 @@ if (!hasIpv6) {
     const createSocket = dgram.createSocket;
     dgram.createSocket = function (options, ...rest) {
         const type = typeof options === "string" ? options : options.type;
-        if (type !== "udp6") return createSocket.call(this, options, ...rest);
+        const base = { ...(typeof options === "string" ? { type } : options), reuseAddr: true };
+        if (type !== "udp6") return createSocket.call(this, base, ...rest);
 
-        const base = typeof options === "string" ? {} : options;
         const socket = createSocket.call(this, { ...base, type: "udp4", ipv6Only: undefined }, ...rest);
         const bind = socket.bind;
         socket.addMembership = socket.dropMembership = socket.setMulticastInterface = () => {};
