@@ -511,6 +511,24 @@ mod tests {
     }
 
     #[test]
+    fn vendor_command_args_are_encoded_with_their_types() {
+        let meta = matter_rs_gen::cluster(0x1312_FC05).expect("Yeelight effects");
+        let cmd = meta.find_command_ci("setEffect").expect("SetEffect");
+        let payload = |colors: Value| {
+            json!({"apply": 1, "effect": {"effectId": 36, "effectParams": [
+                {"mode": 36, "color": colors, "data": "3q0="}]}})
+        };
+        let bytes = encode_command_args(meta, cmd, &payload(json!([1, 2, 3, 4]))).expect("valid payload");
+        let v = tlv_json::tlv_to_json(&TLVElement::new(&bytes)).expect("parse");
+        // A text string would come back as "3q0=" as well, hence the look at the bytes.
+        assert_eq!(v, json!({"0": 1, "1": {"0": 36, "2": [{"3": 36, "6": [1, 2, 3, 4], "7": "3q0="}]}}));
+        assert!(bytes.windows(2).any(|w| w == [0xDE, 0xAD]));
+        // The lamp has a buffer for exactly four colors.
+        assert!(encode_command_args(meta, cmd, &payload(json!([1, 2, 3, 4, 5]))).is_err());
+        assert!(encode_command_args(meta, cmd, &payload(json!([1]))).is_err());
+    }
+
+    #[test]
     fn unknown_field_and_non_object_payloads_are_rejected() {
         let meta = matter_rs_gen::cluster(8).expect("LevelControl");
         let cmd = meta.find_command_ci("moveToLevel").expect("MoveToLevel");
