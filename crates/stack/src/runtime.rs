@@ -19,7 +19,7 @@
 use core::future::pending;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::{BTreeMap, HashMap};
-use std::net::UdpSocket;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
 
@@ -594,25 +594,48 @@ async fn handle_request<C: Crypto>(ctx: Rc<StackCtx<C>>, req: StackRequest) {
 
 /// Dual-stack UDP socket on an ephemeral port.
 ///
-/// Ported verbatim from `spike/src/main.rs:420-435` (itself from rs-matter's
-/// `tests/commissioning.rs`): IPv6 socket with `only_v6` off, so one socket
-/// serves both families, on a kernel-picked port to match `Matter::init`'s
-/// `port = 0`.
+/// An IPv6 socket with `only_v6` off, so one socket serves both families, on a
+/// kernel-picked port to match `Matter::init`'s `port = 0`. A kernel without IPv6
+/// (`ipv6.disable=1`, some containers) gets an IPv4 socket: that still reaches
+/// Wi-Fi and Ethernet devices, which is better than not starting.
 fn create_dual_stack_socket() -> Result<async_io::Async<UdpSocket>, Error> {
-    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))
-        .map_err(|_| ErrorCode::NoNetworkInterface)?;
+    let (socket, ipv6) = udp_socket().map_err(|_| ErrorCode::NoNetworkInterface)?;
     socket
         .set_reuse_address(true)
         .map_err(|_| ErrorCode::NoNetworkInterface)?;
-    socket
-        .set_only_v6(false)
-        .map_err(|_| ErrorCode::NoNetworkInterface)?;
-    let bind_addr = std::net::SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, 0, 0, 0);
+    let bind_addr: SocketAddr = if ipv6 {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    } else {
+        tracing::warn!(
+            "this system has no IPv6: Thread devices cannot be reached, and neither can devices \
+             that announce no IPv4 address"
+        );
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    };
     socket
         .bind(&bind_addr.into())
         .map_err(|_| ErrorCode::NoNetworkInterface)?;
     let socket: UdpSocket = socket.into();
     async_io::Async::new_nonblocking(socket).map_err(|_| ErrorCode::NoNetworkInterface.into())
+}
+
+/// An unbound UDP socket, and whether it is an IPv6 one. That one serves IPv4 too;
+/// the IPv4 one is for a kernel that has no IPv6 at all.
+pub(crate) fn udp_socket() -> std::io::Result<(Socket, bool)> {
+    match Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) {
+        Ok(socket) => {
+            socket.set_only_v6(false)?;
+            Ok((socket, true))
+        }
+        Err(e) => match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
+            Ok(socket) => {
+                tracing::debug!("no IPv6 sockets ({e}), using IPv4");
+                Ok((socket, false))
+            }
+            // The first error is the one that says something.
+            Err(_) => Err(e),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -689,7 +712,8 @@ mod tests {
     fn the_dual_stack_socket_binds_an_ephemeral_dual_stack_port() {
         let socket = create_dual_stack_socket().expect("binding :: on port 0 must work");
         let addr = socket.get_ref().local_addr().expect("a bound socket has an address");
-        assert!(addr.is_ipv6(), "the socket must be the v6 one that also serves v4");
+        let (_, ipv6) = udp_socket().unwrap();
+        assert_eq!(addr.is_ipv6(), ipv6, "the socket must be the v6 one that also serves v4");
         assert_ne!(addr.port(), 0, "port 0 must have been resolved by the kernel");
     }
 }

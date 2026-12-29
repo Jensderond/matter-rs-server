@@ -22,8 +22,6 @@ use rs_matter::error::{Error, ErrorCode};
 use rs_matter::transport::network::{Ipv4Addr, Ipv6Addr};
 use rs_matter::Matter;
 
-use socket2::{Domain, Protocol, Socket, Type};
-
 /// The hostname published in the A/AAAA records backing our mDNS services.
 ///
 /// Only ever seen by other Matter nodes resolving us, and a fixed string is what
@@ -134,22 +132,28 @@ async fn run_builtin_mdns<C: Crypto>(
         MDNS_IPV4_BROADCAST_ADDR, MDNS_IPV6_BROADCAST_ADDR, MDNS_SOCKET_DEFAULT_BIND_ADDR,
     };
 
-    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    let (socket, has_ipv6) = crate::runtime::udp_socket()?;
     socket.set_reuse_address(true)?;
     // Share port 5353 with a system mDNS daemon (avahi, mDNSResponder).
     #[cfg(unix)]
     socket.set_reuse_port(true)?;
-    socket.set_only_v6(false)?;
-    socket.bind(&MDNS_SOCKET_DEFAULT_BIND_ADDR.into())?;
+    let bind_addr = if has_ipv6 {
+        MDNS_SOCKET_DEFAULT_BIND_ADDR
+    } else {
+        (std::net::Ipv4Addr::UNSPECIFIED, MDNS_SOCKET_DEFAULT_BIND_ADDR.port()).into()
+    };
+    socket.bind(&bind_addr.into())?;
     let socket = async_io::Async::<UdpSocket>::new_nonblocking(socket.into())?;
 
     // Tolerate partial multicast setup (e.g. no IPv6 on the interface, or an odd
     // container/VM network): one working family is enough to discover.
-    if let Err(e) = socket
-        .get_ref()
-        .join_multicast_v6(&MDNS_IPV6_BROADCAST_ADDR, interface)
-    {
-        tracing::warn!("join_multicast_v6 on ifindex {interface} failed: {e}");
+    if has_ipv6 {
+        if let Err(e) = socket
+            .get_ref()
+            .join_multicast_v6(&MDNS_IPV6_BROADCAST_ADDR, interface)
+        {
+            tracing::warn!("join_multicast_v6 on ifindex {interface} failed: {e}");
+        }
     }
     if let Err(e) = socket
         .get_ref()
@@ -164,7 +168,7 @@ async fn run_builtin_mdns<C: Crypto>(
             &socket,
             &Host { hostname, ip: ipv4_addr, ipv6: &[ipv6_addr] },
             Some(ipv4_addr),
-            Some(interface),
+            has_ipv6.then_some(interface),
             matter,
             crypto,
         )

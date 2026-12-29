@@ -58,8 +58,20 @@ fn bind_dual_stack(addr: &str) -> std::io::Result<tokio::net::TcpListener> {
     let sock_addr: std::net::SocketAddr = addr
         .parse()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{addr}: {e}")))?;
-    let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
-    socket.set_only_v6(false)?;
+    // A kernel without IPv6 (`ipv6.disable=1`, some containers) has no such socket;
+    // all interfaces are then all IPv4 ones.
+    let (socket, sock_addr) = match Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP)) {
+        Ok(socket) => {
+            socket.set_only_v6(false)?;
+            (socket, sock_addr)
+        }
+        Err(e) if sock_addr.ip().is_unspecified() => {
+            tracing::debug!("no IPv6 sockets ({e}), listening on IPv4");
+            let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+            (socket, (std::net::Ipv4Addr::UNSPECIFIED, sock_addr.port()).into())
+        }
+        Err(e) => return Err(e),
+    };
     socket.set_reuse_address(true)?;
     socket.bind(&sock_addr.into())?;
     // 128: the same backlog std's own `TcpListener::bind` asks for internally
@@ -307,7 +319,8 @@ mod tests {
     async fn dual_stack_bind_accepts_an_ipv4_connection() {
         let listener = bind_dual_stack("[::]:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        assert!(addr.is_ipv6(), "expected an IPv6-family local_addr, got {addr}");
+        let has_ipv6 = Socket::new(Domain::IPV6, Type::STREAM, None).is_ok();
+        assert_eq!(addr.is_ipv6(), has_ipv6, "expected an IPv6-family local_addr, got {addr}");
 
         let accept = tokio::spawn(async move { listener.accept().await });
         tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(("127.0.0.1", addr.port())))
