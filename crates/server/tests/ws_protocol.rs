@@ -62,6 +62,39 @@ async fn malformed_json_gets_invalid_arguments_error() {
 }
 
 #[tokio::test]
+async fn opt_in_events_go_to_the_clients_that_used_their_command() {
+    let stub = Arc::new(StubController::new(test_server_info()));
+    let sender = stub.event_sender();
+    let (addr, _s) = spawn_server(stub).await;
+    let send = |event: &str, data: Value| {
+        sender.send(matter_rs_wire::envelope::EventMessage { event: event.into(), data }).unwrap();
+    };
+    let (mut map, mut listener) = (connect(addr).await, connect(addr).await);
+    for ws in [&mut map, &mut listener] { next_json(ws).await; }
+
+    listener.send(Message::text(r#"{"message_id":"1","command":"start_listening"}"#)).await.unwrap();
+    next_json(&mut listener).await;
+    // The stub does not know the command. The client does, and that is what counts.
+    map.send(Message::text(r#"{"message_id":"1","command":"get_network_topology"}"#)).await.unwrap();
+    assert_eq!(next_json(&mut map).await["error_code"], 9);
+
+    send("node_updated", json!(1));
+    send("network_topology_updated", json!(2));
+    send("thread_diagnostics_updated", json!(3));
+    send("node_updated", json!(4));
+    assert_eq!(next_json(&mut map).await["data"], 2);
+    assert_eq!(next_json(&mut listener).await["data"], 1);
+    assert_eq!(next_json(&mut listener).await["data"], 4);
+
+    // Asking for one of them is not asking for the other, nor to listen.
+    map.send(Message::text(r#"{"message_id":"2","command":"get_thread_border_routers"}"#)).await.unwrap();
+    assert_eq!(next_json(&mut map).await["message_id"], "2");
+    send("node_updated", json!(5));
+    send("thread_diagnostics_updated", json!(6));
+    assert_eq!(next_json(&mut map).await["data"], 6);
+}
+
+#[tokio::test]
 async fn events_only_after_start_listening() {
     let stub = Arc::new(StubController::new(test_server_info()));
     let sender = stub.event_sender();
