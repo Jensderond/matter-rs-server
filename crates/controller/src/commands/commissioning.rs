@@ -13,8 +13,8 @@ use crate::addr::split_ip_port;
 use crate::api::CommandError;
 use crate::commands::{err, invalid, narrow, opt_str, opt_u64, opt_u64_strict, require_u64, stack_err};
 use crate::real::MatterController;
-use crate::stack_api::{CommissionRequest, PaseTarget};
-use crate::storage::{allocate_node_id, format_node_date, NodeRecord};
+use crate::stack_api::{BluetoothSupport, CommissionRequest, NetworkCredentials, PaseTarget};
+use crate::storage::{allocate_node_id, format_node_date, ConfigData, NodeRecord};
 
 /// A failed commission or its follow-up interview, as the client sees it.
 ///
@@ -41,7 +41,11 @@ fn commission_failed(e: crate::stack_api::StackError) -> CommandError {
 /// `commission_with_code` and `commission_on_network`. Holds `alloc_lock` for
 /// the whole flow: it serializes node-id allocation the same way Node's
 /// mutex does, and PASE commissioning serializes upstream anyway.
-async fn do_commission(c: &MatterController, target: PaseTarget) -> Result<Value, CommandError> {
+///
+/// `bluetooth` is `Some` if the device may be looked for over Bluetooth as well.
+async fn do_commission(
+    c: &MatterController, target: PaseTarget, bluetooth: Option<NetworkCredentials>,
+) -> Result<Value, CommandError> {
     let _guard = c.alloc_lock.lock().await;
 
     // Allocate + persist the node id BEFORE commissioning. `update_config`
@@ -57,7 +61,7 @@ async fn do_commission(c: &MatterController, target: PaseTarget) -> Result<Value
     }).await;
     let fabric_label = c.config_snapshot().fabric_label;
 
-    let req = CommissionRequest { node_id, target, fabric_label };
+    let req = CommissionRequest { node_id, target, fabric_label, bluetooth };
     let outcome = c.stack.commission(req).await.map_err(commission_failed)?;
 
     let attributes = match c.stack.interview(node_id).await {
@@ -111,8 +115,28 @@ pub async fn commission_with_code(c: &MatterController, args: &Map<String, Value
     if code.is_empty() {
         return Err(invalid("No pairing code provided"));
     }
-    // `network_only` is accepted-and-ignored: we have no BLE, always on-network.
-    do_commission(c, PaseTarget::Code { code: code.to_string() }).await
+    let credentials = stored_credentials(&c.config_snapshot(), args)?;
+    let network_only = args.get("network_only").and_then(Value::as_bool).unwrap_or(false);
+    let bluetooth = (!network_only && c.stack.bluetooth() != BluetoothSupport::None).then_some(credentials);
+    do_commission(c, PaseTarget::Code { code: code.to_string() }, bluetooth).await
+}
+
+/// The stored credentials that `wifi_credentials_id` and `thread_dataset_id` name,
+/// or the default ones. Naming one that does not exist is an error, also where it
+/// would not be used; an empty one is as good as none.
+fn stored_credentials(cfg: &ConfigData, args: &Map<String, Value>) -> Result<NetworkCredentials, CommandError> {
+    let wifi_id = opt_str(args, "wifi_credentials_id");
+    let thread_id = opt_str(args, "thread_dataset_id");
+    let wifi = cfg.wifi_credentials.get(wifi_id.unwrap_or("default"));
+    let thread = cfg.thread_datasets.get(thread_id.unwrap_or("default"));
+    match (wifi_id, thread_id) {
+        (Some(id), _) if wifi.is_none() => Err(invalid(format!("Unknown wifi_credentials_id: {id}"))),
+        (_, Some(id)) if thread.is_none() => Err(invalid(format!("Unknown thread_dataset_id: {id}"))),
+        _ => Ok(NetworkCredentials {
+            wifi: wifi.filter(|w| !w.ssid.is_empty() && !w.password.is_empty()).cloned(),
+            thread_dataset: thread.filter(|t| !t.is_empty()).cloned(),
+        }),
+    }
 }
 
 /// Where to commission for a client-supplied `ip_addr`, or `None` to discover the
@@ -163,7 +187,7 @@ pub async fn commission_on_network(c: &MatterController, args: &Map<String, Valu
         Some(addr) => PaseTarget::Address { passcode, addr: addr.to_string() },
         None => PaseTarget::OnNetwork { passcode, long_discriminator, short_discriminator, vendor_id },
     };
-    do_commission(c, target).await
+    do_commission(c, target, None).await
 }
 
 pub async fn open_commissioning_window(c: &MatterController, args: &Map<String, Value>) -> Result<Value, CommandError> {
@@ -244,6 +268,45 @@ mod tests {
         // node id advanced + persisted
         let e = call(&r, "get_node", json!({"node_id": 1})).await;
         assert!(e.is_ok());
+    }
+
+    /// The credentials go to the stack only when it may use Bluetooth.
+    #[tokio::test]
+    async fn commission_with_code_offers_the_stored_credentials_over_bluetooth() {
+        use crate::stack_api::BluetoothSupport;
+        let r = rig();
+        call(&r, "set_wifi_credentials", json!({"ssid": "home", "credentials": "secret"})).await.unwrap();
+        call(&r, "set_thread_dataset", json!({"dataset": "0e08"})).await.unwrap();
+        let code = json!({"code": "MT:TEST"});
+        let offered = || r.stack.commission_bluetooth.lock().unwrap().clone();
+
+        call(&r, "commission_with_code", code.clone()).await.unwrap_err();
+        assert!(offered().is_none(), "no Bluetooth");
+
+        *r.stack.bluetooth.lock().unwrap() = BluetoothSupport::Proxy;
+        call(&r, "commission_with_code", code).await.unwrap_err();
+        let credentials = offered().unwrap();
+        let wifi = credentials.wifi.as_ref().unwrap();
+        assert_eq!((wifi.ssid.as_str(), wifi.password.as_str()), ("home", "secret"));
+        assert_eq!(credentials.thread_dataset.as_deref(), Some("0e08"));
+        let debug = format!("{credentials:?}");
+        assert!(!debug.contains("secret") && !debug.contains("0e08"), "{debug}");
+
+        call(&r, "commission_with_code", json!({"code": "MT:TEST", "network_only": true})).await.unwrap_err();
+        assert!(offered().is_none(), "network_only");
+        call(&r, "commission_on_network", json!({"setup_pin_code": 20202021})).await.unwrap_err();
+        assert!(offered().is_none(), "commission_on_network");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_credentials_id_is_invalid_arguments() {
+        let r = rig();
+        for (key, network_only) in [("wifi_credentials_id", false), ("thread_dataset_id", true)] {
+            let args = json!({"code": "MT:TEST", key: "nope", "network_only": network_only});
+            let e = call(&r, "commission_with_code", args).await.unwrap_err();
+            assert_eq!((e.code.code(), e.details), (8, format!("Unknown {key}: nope")));
+        }
+        assert!(r.stack.calls().iter().all(|c| !c.starts_with("commission")));
     }
 
     /// Task 19's live-device finding: rs-matter hands back an IPv6 peer as

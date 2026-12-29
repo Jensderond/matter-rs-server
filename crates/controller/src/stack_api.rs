@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use crate::storage::WifiCredential;
+
 /// Stack-side failure, mapped to wire error codes by the controller.
 #[derive(Debug, Clone)]
 pub struct StackError {
@@ -85,6 +87,38 @@ pub struct CommissionRequest {
     pub node_id: u64,
     pub target: PaseTarget,
     pub fabric_label: String,
+    /// Look for the device over Bluetooth too, and hand it these credentials if
+    /// that is where it is found. `None`: only on the IP network.
+    pub bluetooth: Option<NetworkCredentials>,
+}
+
+/// How a device that is not on the IP network yet gets there.
+#[derive(Clone, Default)]
+pub struct NetworkCredentials {
+    pub wifi: Option<WifiCredential>,
+    /// Thread operational dataset, hex.
+    pub thread_dataset: Option<String>,
+}
+
+/// Hand-written: the dataset holds the Thread network key.
+impl std::fmt::Debug for NetworkCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkCredentials")
+            .field("wifi", &self.wifi)
+            .field("thread_dataset", &self.thread_dataset.as_ref().map(|_| format_args!("[redacted]")))
+            .finish()
+    }
+}
+
+/// What the stack can reach a new device over, next to the IP network.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BluetoothSupport {
+    #[default]
+    None,
+    /// `--bluetooth-adapter`
+    Adapter,
+    /// `--ble-proxy`
+    Proxy,
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +160,7 @@ pub struct AttributePathSpec {
 
 #[async_trait::async_trait]
 pub trait Stack: Send + Sync + 'static {
+    fn bluetooth(&self) -> BluetoothSupport { BluetoothSupport::None }
     async fn commission(&self, req: CommissionRequest) -> Result<CommissionOutcome, StackError>;
     /// Read attributes; returns concrete ("e/c/a", tag-based JSON) pairs.
     async fn read_attributes(&self, node_id: u64, paths: Vec<AttributePathSpec>, fabric_filtered: bool)
@@ -171,6 +206,9 @@ pub mod fake {
         pub read_response: Mutex<Option<Result<AttributeValues, StackError>>>,
         pub invoke_response: Mutex<Option<Result<Value, StackError>>>,
         pub write_response: Mutex<Option<Result<u8, StackError>>>,
+        pub bluetooth: Mutex<BluetoothSupport>,
+        /// The credentials of the last `commission`, which `calls` leaves out.
+        pub commission_bluetooth: Mutex<Option<NetworkCredentials>>,
         pub commission_response: Mutex<Option<Result<CommissionOutcome, StackError>>>,
         pub interview_response: Mutex<Option<Result<BTreeMap<String, Value>, StackError>>>,
         pub window_response: Mutex<Option<Result<WindowInfo, StackError>>>,
@@ -191,7 +229,9 @@ pub mod fake {
 
     #[async_trait::async_trait]
     impl Stack for FakeStack {
+        fn bluetooth(&self) -> BluetoothSupport { *self.bluetooth.lock().unwrap() }
         async fn commission(&self, req: CommissionRequest) -> Result<CommissionOutcome, StackError> {
+            *self.commission_bluetooth.lock().unwrap() = req.bluetooth.clone();
             let target_desc = match &req.target {
                 PaseTarget::Code { code } => format!("code={code}"),
                 PaseTarget::OnNetwork { passcode, long_discriminator, short_discriminator, vendor_id } =>
