@@ -10,6 +10,16 @@ fn dirs_next_home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// A switch's value as matterjs-server reads it: `--flag`, `--flag=yes`, or an
+/// environment variable, where an empty one means off.
+fn parse_bool(value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "false" | "0" | "no" | "off" => Ok(false),
+        "true" | "1" | "yes" | "on" => Ok(true),
+        _ => Err("use true/false, 1/0, yes/no, or on/off".into()),
+    }
+}
+
 /// CLI compatible with matterjs-server's (docs/cli.md there). Out-of-scope
 /// flags are accepted + warned + ignored so existing unit files keep starting.
 #[derive(Debug, Parser)]
@@ -56,6 +66,12 @@ pub struct Config {
 
     #[arg(long = "default-fabric-label", env = "DEFAULT_FABRIC_LABEL")]
     pub default_fabric_label: Option<String>,
+
+    /// Give the time (and time zone) to nodes that keep one, when the clock of this
+    /// host is synchronized.
+    #[arg(long = "enable-time-sync", env = "ENABLE_TIME_SYNC", default_value_t = false,
+          num_args = 0..=1, default_missing_value = "true", value_parser = parse_bool)]
+    pub enable_time_sync: bool,
 
     // ---- accepted-but-ignored (out of scope in v1; see design spec) ----
     #[arg(long = "bluetooth-adapter", env = "BLUETOOTH_ADAPTER", hide = true)]
@@ -112,6 +128,7 @@ mod tests {
         "LOG_FILE",
         "PRIMARY_INTERFACE",
         "DEFAULT_FABRIC_LABEL",
+        "ENABLE_TIME_SYNC",
         "BLUETOOTH_ADAPTER",
         "BLE_PROXY",
     ];
@@ -178,6 +195,23 @@ mod tests {
             ])
             .unwrap();
             assert!(c.ble_proxy); // captured, warned about at startup, never acted on
+        });
+    }
+
+    #[test]
+    fn time_sync_is_switched_on_as_in_matterjs_server() {
+        with_clean_env(|| {
+            let enabled = |args: &[&str]| {
+                Config::try_parse_from([&["matter-rs-server"], args].concat()).map(|c| c.enable_time_sync)
+            };
+            assert!(!enabled(&[]).unwrap());
+            assert!(enabled(&["--enable-time-sync"]).unwrap());
+            assert!(!enabled(&["--enable-time-sync", "off", "--port", "1"]).unwrap());
+            assert!(enabled(&["--enable-time-sync=maybe"]).is_err());
+            for (value, expected) in [("1", true), ("true", true), ("0", false), ("", false)] {
+                std::env::set_var("ENABLE_TIME_SYNC", value);
+                assert_eq!(enabled(&[]).unwrap(), expected, "{value:?}");
+            }
         });
     }
 

@@ -8,6 +8,7 @@ pub mod endpoints;
 pub mod node_manager;
 pub mod real;
 pub mod commands;
+pub mod time_sync;
 pub mod vendors;
 
 pub(crate) mod lock;

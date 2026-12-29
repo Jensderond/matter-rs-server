@@ -5,6 +5,7 @@ use clap::Parser;
 
 use matter_rs_controller::stack_api::{Stack, StackEvent};
 use matter_rs_controller::storage::{normalize_fabric_label, Storage};
+use matter_rs_controller::time_sync;
 use matter_rs_server::{config::Config, http, import, logging};
 use socket2::{Domain, Protocol, Socket, Type};
 
@@ -178,8 +179,10 @@ async fn main() {
     // a shutdown with a non-zero exit.
     let (relay_tx, relay_rx) = tokio::sync::mpsc::unbounded_channel::<StackEvent>();
     let (died_tx, died_rx) = tokio::sync::oneshot::channel::<()>();
+    let (time_sync, time_sync_rx) = time_sync::channel(config.enable_time_sync);
     tokio::spawn(async move {
         while let Some(ev) = stack_events.recv().await {
+            time_sync.observe(&ev);
             // Only fails once the controller is gone, i.e. we are already
             // tearing down; there is nobody left to relay to either way.
             if relay_tx.send(ev).is_err() {
@@ -206,6 +209,9 @@ async fn main() {
         log_control,
         relay_rx,
     );
+    if let Some(rx) = time_sync_rx {
+        tokio::spawn(time_sync::run(controller.clone(), rx));
+    }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let state = http::AppState {
