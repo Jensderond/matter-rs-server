@@ -200,6 +200,10 @@ async fn main() {
         log_control,
         relay_rx,
     );
+    if !config.disable_thread_diagnostics {
+        let found = controller.enable_thread_diagnostics(config.thread_rest_probe_port);
+        matter_rs_stack::border_routers::spawn(found, config.primary_interface.clone());
+    }
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let state = http::AppState {
