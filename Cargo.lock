@@ -1557,6 +1557,7 @@ dependencies = [
  "hex",
  "matter-rs-controller",
  "matter-rs-stack",
+ "percent-encoding",
  "serde",
  "serde_json",
  "tempfile",

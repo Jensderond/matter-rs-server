@@ -5,6 +5,7 @@ pub mod checks;
 pub mod convert;
 pub mod decode;
 pub mod jsdb;
+mod plain_drivers;
 
 use std::io;
 use std::path::{Path, PathBuf};

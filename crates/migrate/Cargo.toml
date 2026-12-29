@@ -22,6 +22,8 @@ thiserror.workspace = true
 # integration fixture generator (write).
 flate2 = "1"
 hex = "0.4"
+# File names of matter.js's `file` storage driver.
+percent-encoding = "2"
 clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]

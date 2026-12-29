@@ -7,6 +7,8 @@
 //! One deliberate deviation: matter.js skips malformed WAL lines with a
 //! warning; we hard-error naming the line, because a migration that silently
 //! drops commits is the failure mode most likely to look like success.
+//!
+//! `open_namespace` also dispatches to the older formats in `plain_drivers`.
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -14,10 +16,12 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-/// Context name -> field map, matter.js's in-memory KV shape.
-type Data = BTreeMap<String, serde_json::Map<String, Value>>;
+use crate::plain_drivers;
 
-/// A replayed matter.js WAL KV namespace: context name -> field map.
+/// Context name -> field map, matter.js's in-memory KV shape.
+pub(crate) type Data = BTreeMap<String, serde_json::Map<String, Value>>;
+
+/// A loaded matter.js KV namespace: context name -> field map.
 pub struct JsDb {
     data: Data,
 }
@@ -51,11 +55,19 @@ pub enum JsdbError {
         count: usize,
         found: Vec<String>,
     },
-    #[error("{path} is not a WAL KV namespace: driver.json says {found}")]
-    NotWalKv {
+    #[error("{path} is not a key-value namespace this tool can read: driver.json says {found}")]
+    UnknownDriver {
         path: std::path::PathBuf,
         found: String,
     },
+    #[error(
+        "{path} is a SQLite store (MATTER_STORAGE_DRIVER=sqlite), which this tool cannot read. \
+         matterjs-server 0.7.0 and newer convert it: start it once on this store without \
+         MATTER_STORAGE_DRIVER, stop it when it is up, and try again"
+    )]
+    Sqlite { path: std::path::PathBuf },
+    #[error("cannot parse {path}: {reason}")]
+    BadValueFile { path: std::path::PathBuf, reason: String },
     #[error("bad snapshot {path}: {reason}")]
     BadSnapshot { path: std::path::PathBuf, reason: String },
     #[error("bad WAL line {path}:{line_number}: {reason}")]
@@ -81,7 +93,7 @@ struct CommitId {
 
 /// Read a file's raw bytes, mapping IO errors to `JsdbError::Io`. Never opens
 /// anything for writing.
-fn read_bytes(path: &Path) -> Result<Vec<u8>, JsdbError> {
+pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>, JsdbError> {
     std::fs::read(path).map_err(|source| JsdbError::Io {
         path: path.to_path_buf(),
         source,
@@ -128,6 +140,9 @@ impl JsDb {
         all_names.sort();
         namespaces.sort();
         match namespaces.len() {
+            0 if all_names.iter().any(|n| n.starts_with("server-") && n.ends_with(".db")) => {
+                Err(JsdbError::Sqlite { path: root.to_path_buf() })
+            }
             0 => Err(JsdbError::NoNamespace {
                 root: root.to_path_buf(),
                 found: all_names,
@@ -145,27 +160,43 @@ impl JsDb {
         }
     }
 
-    /// Load one namespace directory: driver check, then snapshot, then WAL
-    /// replay strictly after the snapshot's commitId.
+    /// Load one namespace directory with the driver that `driver.json` names. For
+    /// the WAL that is the snapshot, then the replay strictly after its commitId.
     pub fn open_namespace(dir: &Path) -> Result<JsDb, JsdbError> {
         let driver_path = dir.join("driver.json");
+        let has_data = || plain_drivers::value_files(dir).is_ok_and(|files| !files.is_empty());
+        if !driver_path.exists() && has_data() {
+            let data = if dir.join(plain_drivers::JSON_FILE).is_file() {
+                plain_drivers::load_json(dir)?
+            } else {
+                plain_drivers::load_files(dir)?
+            };
+            return Ok(JsDb { data });
+        }
         let driver_bytes = read_bytes(&driver_path)?;
-        let driver: Value = serde_json::from_slice(&driver_bytes).map_err(|e| JsdbError::NotWalKv {
+        let driver: Value = serde_json::from_slice(&driver_bytes).map_err(|e| JsdbError::UnknownDriver {
             path: driver_path.clone(),
             found: format!("<unparseable: {e}>"),
         })?;
         let kind = driver.get("kind").and_then(Value::as_str).unwrap_or("");
-        let store_type = driver.get("type").and_then(Value::as_str).unwrap_or("");
-        if kind != "wal" || store_type != "kv" {
-            return Err(JsdbError::NotWalKv {
-                path: driver_path,
-                found: String::from_utf8_lossy(&driver_bytes).trim().to_string(),
-            });
-        }
-
-        let (mut data, after) = load_snapshot(dir)?;
-        replay_wal(dir, &mut data, after)?;
-
+        // matter.js reads a missing type as "kv".
+        let store_type = driver.get("type").and_then(Value::as_str).unwrap_or("kv");
+        let data = match (kind, store_type) {
+            ("wal", "kv") => {
+                let (mut data, after) = load_snapshot(dir)?;
+                replay_wal(dir, &mut data, after)?;
+                data
+            }
+            ("file", "kv") => plain_drivers::load_files(dir)?,
+            ("json", "kv") => plain_drivers::load_json(dir)?,
+            ("sqlite", "kv") => return Err(JsdbError::Sqlite { path: dir.to_path_buf() }),
+            _ => {
+                return Err(JsdbError::UnknownDriver {
+                    path: driver_path,
+                    found: String::from_utf8_lossy(&driver_bytes).trim().to_string(),
+                })
+            }
+        };
         Ok(JsDb { data })
     }
 
@@ -225,14 +256,7 @@ fn load_snapshot(
 
     let snapshot: SnapshotFile = serde_json::from_str(&text).map_err(|e| JsdbError::BadSnapshot {
         path: path.to_path_buf(),
-        // Not `e.to_string()`: serde quotes a mistyped string value, which here
-        // may be key material.
-        reason: format!(
-            "{:?} error at line {} column {}",
-            e.classify(),
-            e.line(),
-            e.column()
-        ),
+        reason: plain_drivers::parse_error(&e),
     })?;
 
     Ok((snapshot.data, Some(snapshot.commit_id)))
@@ -652,11 +676,13 @@ mod tests {
     }
 
     #[test]
-    fn driver_json_must_declare_a_wal_kv_store() {
+    fn driver_json_must_declare_a_known_kv_store() {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path()).unwrap();
         std::fs::write(d.path().join("driver.json"), br#"{"kind":"jsonfile","type":"kv"}"#).unwrap();
-        assert!(matches!(JsDb::open_namespace(d.path()), Err(JsdbError::NotWalKv { .. })));
+        assert!(matches!(JsDb::open_namespace(d.path()), Err(JsdbError::UnknownDriver { .. })));
+        std::fs::write(d.path().join("driver.json"), br#"{"kind":"wal","type":"blob"}"#).unwrap();
+        assert!(matches!(JsDb::open_namespace(d.path()), Err(JsdbError::UnknownDriver { .. })));
     }
 
     /// Store-root discovery: exactly one server-* namespace; python-migration
