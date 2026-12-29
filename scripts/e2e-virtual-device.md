@@ -245,3 +245,7 @@ MRS_E2E=1 cargo test -p matter-rs-server --test e2e_virtual -- --ignored --nocap
 
 Skips cleanly (early return, no failure) without `MRS_E2E=1`, which is how
 `cargo test --workspace` stays hermetic.
+
+The same command also runs a second device, `scripts/matterjs-vendor-device.cjs`: a
+plug with vendor clusters, for the names of those, the poller and test nodes. That
+test takes two to three minutes, most of it waiting for the poller.

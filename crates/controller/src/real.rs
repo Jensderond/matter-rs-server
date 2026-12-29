@@ -17,6 +17,7 @@ use crate::node_manager::NodeManager;
 use crate::registry::Registry;
 use crate::stack_api::{Stack, StackEvent};
 use crate::storage::{ConfigData, ServerIdentity, Storage};
+use crate::test_nodes::{self, TestNodes};
 
 pub trait LogLevels: Send + Sync + 'static {
     fn get(&self) -> (String, Option<String>);
@@ -42,6 +43,7 @@ pub struct MatterController {
     pub(crate) label_locked: bool,
     pub(crate) label_owner: Mutex<Option<ConnId>>,
     pub(crate) log: Arc<dyn LogLevels>,
+    pub(crate) test_nodes: TestNodes,
 }
 
 impl MatterController {
@@ -68,6 +70,7 @@ impl MatterController {
             config: Mutex::new(config), config_write: tokio::sync::Mutex::new(()),
             alloc_lock: tokio::sync::Mutex::new(()),
             events, history, label_locked, label_owner: Mutex::new(None), log,
+            test_nodes: TestNodes::default(),
         });
 
         // Kick off supervisors for every already-commissioned node.
@@ -157,10 +160,11 @@ impl MatterController {
 #[async_trait::async_trait]
 impl Controller for MatterController {
     fn server_info(&self) -> ServerInfoMessage { self.build_server_info() }
-    fn node_count(&self) -> usize { self.registry.len() }
+    fn node_count(&self) -> usize { self.registry.len() + self.test_nodes.len() }
 
     async fn handle_command(&self, conn: ConnId, cmd: &CommandMessage) -> Result<Value, CommandError> {
         let args = &cmd.args;
+        if let Some(result) = test_nodes::handle_command(self, cmd) { return result; }
         match cmd.command.as_str() {
             "server_info" => Ok(serde_json::to_value(self.build_server_info()).unwrap()),
             "start_listening" => commands::nodes::get_nodes(self, &Default::default()).await,
@@ -189,6 +193,7 @@ impl Controller for MatterController {
             "remove_matter_fabric" => commands::fabrics::remove_matter_fabric(self, args).await,
             "set_acl_entry" => commands::fabrics::set_acl_entry(self, args).await,
             "set_node_binding" => commands::fabrics::set_node_binding(self, args).await,
+            "import_test_node" => test_nodes::import(self, args),
             "get_vendor_names" => commands::misc::get_vendor_names(self, args).await,
             "get_loglevel" => commands::misc::get_loglevel(self, args).await,
             "set_loglevel" => commands::misc::set_loglevel(self, args).await,

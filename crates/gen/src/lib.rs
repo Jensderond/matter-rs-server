@@ -1,4 +1,5 @@
-//! Build-time cluster metadata from the CSA .matter IDL (vendored V1.6.0.0).
+//! Build-time cluster metadata from the CSA .matter IDL (vendored V1.6.0.0), plus
+//! the vendor-specific clusters of idl/vendor-clusters.matter.
 //! Used for: device_command name->id, name-based JSON for command responses
 //! and events, and TLV type hints for JSON->TLV encoding.
 
@@ -19,7 +20,10 @@ pub struct Cmd { pub code: u32, pub name: &'static str, pub input: Option<&'stat
 #[derive(Debug)]
 pub struct Struct { pub name: &'static str, pub fields: &'static [Field] }
 #[derive(Debug)]
-pub struct Field { pub code: u32, pub name: &'static str, pub ty: &'static str, pub is_list: bool, pub optional: bool, pub nullable: bool }
+pub struct Field { pub code: u32, pub name: &'static str, pub ty: &'static str, pub is_list: bool,
+    /// Fewest and most entries of a list, for the few vendor lists that state it.
+    pub items: Option<(usize, usize)>,
+    pub optional: bool, pub nullable: bool }
 #[derive(Debug)]
 pub struct Event { pub code: u32, pub name: &'static str, pub fields: &'static [Field] }
 
@@ -69,7 +73,10 @@ mod tests {
     /// with build.rs, which drops whatever it fails to recognize without a word.
     #[test]
     fn nothing_in_the_idl_is_dropped() {
-        let idl = include_str!("../idl/controller-clusters-V1.6.0.0.matter");
+        let idl = concat!(
+            include_str!("../idl/controller-clusters-V1.6.0.0.matter"),
+            include_str!("../idl/vendor-clusters.matter")
+        );
         let (mut clusters, mut attrs, mut cmds, mut structs, mut events, mut fields) = (0, 0, 0, 0, 0, 0);
         let mut in_fields = false;
         for line in idl.lines().map(str::trim) {
@@ -79,7 +86,7 @@ mod tests {
             if line.starts_with('/') || line.starts_with('*') {
                 continue;
             } else if line.ends_with('{') {
-                clusters += has("cluster") as usize;
+                clusters += (has("cluster") && !has("extend")) as usize;
                 structs += has("struct") as usize;
                 // "event access(read: administer) Name = N {" still has it up front.
                 events += has("event") as usize;
@@ -112,10 +119,45 @@ mod tests {
     #[test]
     fn attribute_list_survives_in_every_cluster() {
         // Its name contains the "attribute" keyword, which once split it away.
-        for c in CLUSTERS {
+        // The vendor clusters leave the global attributes out.
+        for c in CLUSTERS.iter().filter(|c| matches!(c.code >> 16, 0 | 0xFFF1) && c.code != 0x0B04) {
             let a = c.attr(65531).unwrap_or_else(|| panic!("{} lacks attributeList", c.name));
             assert_eq!((a.name, a.ty, a.is_list), ("attributeList", "attrib_id", true));
         }
+    }
+
+    #[test]
+    fn vendor_clusters_resolve() {
+        let eve = cluster(0x130A_FC01).expect("Eve");
+        assert_eq!(eve.attr(0x130A_000A).map(|a| (a.name, a.ty)), Some(("watt", "single")));
+
+        let heiman = cluster(0x120B_FC01).expect("Heiman");
+        let siren = heiman.find_command_ci("sirenActivate").expect("SirenActivate");
+        let input = heiman.find_struct(siren.input.unwrap()).unwrap();
+        let fields: Vec<_> = input.fields.iter().map(|f| (f.code, f.name, f.ty)).collect();
+        assert_eq!(fields, [(0, "sirenType", "int8u"), (1, "volume", "int8u"), (2, "duration", "int16u")]);
+
+        let yeelight = cluster(0x1312_FC05).expect("Yeelight effects");
+        let gif = yeelight.find_command_ci("sendGifDataFragment").unwrap();
+        assert_eq!((gif.code, gif.output), (0x1312_000F, Some("SendGifDataFragmentResponse")));
+        let config = yeelight.find_struct("YeelightEffectConfig").unwrap();
+        let color = config.fields.iter().find(|f| f.name == "color").unwrap();
+        assert_eq!((color.is_list, color.items), (true, Some((4, 4))));
+
+        let aqara = cluster(0x115F_FC0C).expect("Aqara location");
+        let location = aqara.event(0).unwrap().fields[0].ty;
+        assert_eq!(aqara.find_struct(location).unwrap().fields.len(), 9);
+    }
+
+    #[test]
+    fn vendor_attributes_extend_a_standard_cluster() {
+        let covering = cluster(0x0102).unwrap();
+        assert_eq!(covering.name, "WindowCovering");
+        assert_eq!(covering.attr(0x1534_0004).unwrap().ty, "boolean");
+        assert!(covering.attr(0).is_some() && covering.find_command_ci("upOrOpen").is_some());
+        let thermostat = cluster(0x0201).unwrap();
+        let list = thermostat.attr(0x1349_0010).unwrap();
+        assert!(list.is_list && thermostat.find_struct(list.ty).is_some());
     }
 
     #[test]

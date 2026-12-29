@@ -143,11 +143,11 @@ mod tests {
         }
         // and the honest-stub / gated set:
         for name in ["get_icd_state", "register_icd", "unregister_icd", "resync_icd",
-                     "check_node_update", "update_node"] {
+                     "check_node_update", "update_node", "import_test_node"] {
             let e = call(&r, name, json!({"node_id": 1})).await.unwrap_err();
             assert!(!e.details.starts_with("Unknown command"), "{name}");
         }
-        for name in ["import_test_node", "send_webrtc_provider_command", "subscribe_attribute",
+        for name in ["send_webrtc_provider_command", "subscribe_attribute",
                      "get_thread_diagnostics", "get_thread_border_routers", "get_network_topology"] {
             let e = call(&r, name, json!({})).await.unwrap_err();
             assert_eq!(e.code.code(), 9, "{name} must be Unknown command");

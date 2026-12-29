@@ -1,4 +1,5 @@
-//! Parses idl/controller-clusters-V1.6.0.0.matter into static Rust tables.
+//! Parses idl/controller-clusters-V1.6.0.0.matter, plus the vendor clusters of
+//! idl/vendor-clusters.matter, into static Rust tables.
 //! Focused extractor, not a general IDL parser: clusters, attributes,
 //! commands, (request/response/plain) structs, events. Enum/bitmap blocks
 //! are skipped. Unrecognized lines are ignored.
@@ -13,6 +14,7 @@ type Command = (u64, String, Option<String>, Option<String>, bool);
 struct Cluster {
     name: String,
     code: u64,
+    extends: bool,
     attrs: Vec<(u64, String, String, bool)>,      // code, name, ty, is_list
     cmds: Vec<Command>,
     structs: Vec<(String, Vec<Field>)>,
@@ -25,18 +27,50 @@ struct Field {
     name: String,
     ty: String,
     is_list: bool,
+    /// Entries a list must have, from "name[4]" or "name[0..16]".
+    items: Option<(u64, u64)>,
     optional: bool,
     nullable: bool,
 }
 
 fn main() {
     println!("cargo:rerun-if-changed=idl/controller-clusters-V1.6.0.0.matter");
+    println!("cargo:rerun-if-changed=idl/vendor-clusters.matter");
     println!("cargo:rerun-if-changed=build.rs");
     let src = std::fs::read_to_string("idl/controller-clusters-V1.6.0.0.matter").unwrap();
-    let (clusters, globals) = parse(&src);
+    let (mut clusters, globals) = parse(&src);
+    let vendor = std::fs::read_to_string("idl/vendor-clusters.matter").unwrap();
+    add_vendor_clusters(&mut clusters, parse(&vendor).0);
     let out = render(&clusters, &globals);
     let dest = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("tables.rs");
     std::fs::write(dest, out).unwrap();
+}
+
+/// "extend cluster" adds to a standard cluster, "cluster" is a new one.
+fn add_vendor_clusters(clusters: &mut Vec<Cluster>, vendor: Vec<Cluster>) {
+    for v in vendor {
+        match (v.extends, clusters.iter_mut().find(|c| c.code == v.code)) {
+            (true, Some(c)) => {
+                c.attrs.extend(v.attrs);
+                c.cmds.extend(v.cmds);
+                c.structs.extend(v.structs);
+                c.events.extend(v.events);
+            }
+            (false, None) => clusters.push(v),
+            (true, None) => panic!("{} extends an unknown cluster", v.name),
+            (false, Some(c)) => panic!("{} has the id of {}", v.name, c.name),
+        }
+    }
+    clusters.sort_by_key(|c| c.code);
+}
+
+/// Decimal, or hexadecimal with a 0x prefix.
+fn parse_code(s: &str) -> Option<u64> {
+    let s = s.trim();
+    match s.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None => s.parse().ok(),
+    }
 }
 
 /// "int8u level = 0;" / "optional nullable CharString<32> foo = 1;" /
@@ -44,7 +78,7 @@ fn main() {
 fn parse_field(line: &str) -> Option<Field> {
     let line = line.trim().trim_end_matches(';');
     let (decl, code) = line.rsplit_once('=')?;
-    let code: u64 = code.trim().parse().ok()?;
+    let code = parse_code(code)?;
     let mut toks: Vec<&str> = decl.split_whitespace().collect();
     let (mut optional, mut nullable) = (false, false);
     // strip qualifiers from the front, keeping the two the encoder needs to
@@ -60,11 +94,17 @@ fn parse_field(line: &str) -> Option<Field> {
     if toks.len() < 2 { return None; }
     let name_tok = toks[toks.len() - 1];
     let ty_tok = toks[toks.len() - 2];
-    let is_list = name_tok.ends_with("[]");
-    let name = name_tok.trim_end_matches("[]").to_string();
+    let (name, list) = match name_tok.strip_suffix(']').and_then(|s| s.split_once('[')) {
+        Some((name, items)) => (name, Some(items)),
+        None => (name_tok, None),
+    };
+    let items = list.filter(|s| !s.is_empty()).map(|s| {
+        let (min, max) = s.split_once("..").unwrap_or((s, s));
+        (min.parse().unwrap(), max.parse().unwrap())
+    });
     // "octet_string<32>" -> "octet_string"
     let ty = ty_tok.split('<').next().unwrap_or(ty_tok).to_string();
-    Some(Field { code, name, ty, is_list, optional, nullable })
+    Some(Field { code, name: name.to_string(), ty, is_list: list.is_some(), items, optional, nullable })
 }
 
 /// -> (clusters, structs declared outside any cluster)
@@ -111,7 +151,8 @@ fn parse(src: &str) -> (Vec<Cluster>, Vec<(String, Vec<Field>)>) {
                 if let Some(c) = cur.take() { clusters.push(c); }
                 cur = Some(Cluster {
                     name: words[pos + 1].to_string(),
-                    code: words[pos + 3].trim_end_matches(['{', ' ']).parse().unwrap_or(u64::MAX),
+                    code: parse_code(words[pos + 3].trim_end_matches('{')).unwrap_or(u64::MAX),
+                    extends: words[..pos].contains(&"extend"),
                     ..Default::default()
                 });
                 continue;
@@ -144,7 +185,7 @@ fn parse(src: &str) -> (Vec<Cluster>, Vec<(String, Vec<Field>)>) {
                 let rest = strip_access(rest);
                 let rest = rest.trim().trim_end_matches('{').trim();
                 if let Some((name_part, code_part)) = rest.rsplit_once('=') {
-                    if let Ok(code) = code_part.trim().parse::<u64>() {
+                    if let Some(code) = parse_code(code_part) {
                         let name = name_part.trim().to_string();
                         block = Some((Block::Event(code, name), Vec::new()));
                         depth_in_block = 1;
@@ -197,7 +238,7 @@ fn strip_access(s: &str) -> String {
 fn parse_command(s: &str) -> Option<(String, Option<String>, Option<String>, u64)> {
     let s = s.trim().trim_end_matches(';');
     let (sig, code) = s.rsplit_once('=')?;
-    let code: u64 = code.trim().parse().ok()?;
+    let code = parse_code(code)?;
     let (call, output) = sig.rsplit_once(':')?;
     let output = output.trim();
     let output = if output == "DefaultSuccess" { None } else { Some(output.to_string()) };
@@ -213,8 +254,8 @@ fn render(clusters: &[Cluster], globals: &[(String, Vec<Field>)]) -> String {
     let mut o = String::new();
     let esc = |s: &str| s.replace('"', "\\\"");
     let fields = |o: &mut String, fs: &[Field]| {
-        for Field { code, name, ty, is_list, optional, nullable } in fs {
-            writeln!(o, "        Field {{ code: {code}, name: \"{}\", ty: \"{}\", is_list: {is_list}, optional: {optional}, nullable: {nullable} }},", esc(name), esc(ty)).unwrap();
+        for Field { code, name, ty, is_list, items, optional, nullable } in fs {
+            writeln!(o, "        Field {{ code: {code}, name: \"{}\", ty: \"{}\", is_list: {is_list}, items: {items:?}, optional: {optional}, nullable: {nullable} }},", esc(name), esc(ty)).unwrap();
         }
     };
     let structs = |o: &mut String, ss: &[(String, Vec<Field>)]| {

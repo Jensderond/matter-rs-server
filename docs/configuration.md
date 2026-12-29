@@ -8,14 +8,15 @@ and the files it stores.
 `matter-rs-server --help` lists all options. The ones you are most likely to
 need also have an environment variable:
 
-| Option                | Variable            | Default                      |
-| --------------------- | ------------------- | ---------------------------- |
-| `--storage-path`      | `STORAGE_PATH`      | `~/.matter_server`           |
-| `--primary-interface` | `PRIMARY_INTERFACE` | The one of the default route |
-| `--listen-address`    | `LISTEN_ADDRESS`    | All addresses                |
-| `--port`              | `PORT`              | `5580`                       |
-| `--log-level`         | `LOG_LEVEL`         | `info`                       |
-| `--allowed-origin`    | None                | None                         |
+| Option                           | Variable                       | Default                      |
+| -------------------------------- | ------------------------------ | ---------------------------- |
+| `--storage-path`                 | `STORAGE_PATH`                 | `~/.matter_server`           |
+| `--primary-interface`            | `PRIMARY_INTERFACE`            | The one of the default route |
+| `--listen-address`               | `LISTEN_ADDRESS`               | All addresses                |
+| `--port`                         | `PORT`                         | `5580`                       |
+| `--log-level`                    | `LOG_LEVEL`                    | `info`                       |
+| `--allowed-origin`               | None                           | None                         |
+| `--custom-cluster-poll-interval` | `CUSTOM_CLUSTER_POLL_INTERVAL` | `60`                         |
 
 `matter-rs-server --health-check` asks the server that already runs on this
 machine for its health, with the same `--port` and `--listen-address`. It ends
@@ -44,10 +45,9 @@ exist here (`--bluetooth-adapter`, `--ble-proxy`, `--disable-ota`,
 Any other flag stops the server at startup, so remove these from an existing
 unit file: `--dcl-offline`, `--disable-dcl-seed`, `--certificates-dir`,
 `--revocation-sets-dir`, `--enable-time-sync`, `--disable-thread-diagnostics`,
-`--thread-rest-probe-port`, `--custom-cluster-poll-interval`,
-`--disable-auto-subscription`, `--ota-upload-max-in-flight` and
-`--ota-upload-max-size-mb`. `--listen-address` takes IP addresses only, not
-interface names or socket paths.
+`--thread-rest-probe-port`, `--disable-auto-subscription`,
+`--ota-upload-max-in-flight` and `--ota-upload-max-size-mb`. `--listen-address`
+takes IP addresses only, not interface names or socket paths.
 
 ## Access from Web Pages
 

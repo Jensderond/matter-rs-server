@@ -26,7 +26,10 @@ fn ping_attempts(args: &Map<String, Value>) -> Result<u64, CommandError> {
 
 pub async fn get_nodes(c: &MatterController, args: &Map<String, Value>) -> Result<Value, CommandError> {
     let only_available = opt_bool(args, "only_available").unwrap_or(false);
-    Ok(serde_json::to_value(c.registry.all_node_data(only_available)).unwrap())
+    let mut nodes: Vec<Value> = c.registry.all_node_data(only_available).into_iter()
+        .map(|n| serde_json::to_value(n).unwrap()).collect();
+    nodes.extend(c.test_nodes.all(only_available));
+    Ok(Value::Array(nodes))
 }
 
 pub async fn get_node(c: &MatterController, args: &Map<String, Value>) -> Result<Value, CommandError> {

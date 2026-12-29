@@ -211,6 +211,8 @@ async fn main() {
         relay_rx,
     );
 
+    controller.spawn_custom_cluster_poller(Duration::from_secs(config.custom_cluster_poll_interval));
+
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let state = http::AppState {
         controller,
