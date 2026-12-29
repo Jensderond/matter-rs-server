@@ -3,10 +3,11 @@ use serde_json::{json, Map, Value};
 use matter_rs_wire::error::ServerErrorCode;
 
 use crate::api::CommandError;
+use crate::commands::atomic_write::{is_atomic, BUSY};
 use crate::commands::{device_err, err, invalid, narrow, opt_bool, require_str, require_u64};
 use crate::interactions::{WriteRequest, WriteStatus};
 use crate::real::MatterController;
-use crate::stack_api::AttributePathSpec;
+use crate::stack_api::{AttributePathSpec, DeviceStatus};
 
 /// Node splitAttributePath: decimal segments; non-numeric OR the sentinels
 /// 0xffff (endpoint) / 0xffffffff (cluster, attribute) mean wildcard.
@@ -121,12 +122,34 @@ pub async fn write_attribute(c: &MatterController, args: &Map<String, Value>) ->
     };
     let timed_ms = timed_request_timeout(args)?;
 
+    // The device would take this for a part of the atomic write that is open.
+    if is_atomic(cluster, attribute) && c.atomic_writes.is_open(node_id, cluster, spec.endpoint) {
+        let status = DeviceStatus { status: BUSY, cluster_status: None };
+        let endpoints = match spec.endpoint {
+            Some(endpoint) => vec![endpoint],
+            None => endpoints_with(c, node_id, cluster),
+        };
+        let busy: Vec<_> = endpoints.into_iter().map(|endpoint| WriteStatus { endpoint, status }).collect();
+        return Ok(write_results(cluster, attribute, &busy));
+    }
+
     let value = args.get("value").cloned().unwrap_or(Value::Null);
     let req = WriteRequest {
         node_id, endpoint: spec.endpoint, cluster, attribute, value, timed_ms, data_version: None,
     };
     let statuses = c.stack.write(req).await.map_err(|e| device_err(ServerErrorCode::SdkStackError, e))?;
     Ok(write_results(cluster, attribute, &statuses))
+}
+
+/// The endpoints of the node that have `cluster`, in order.
+fn endpoints_with(c: &MatterController, node_id: u64, cluster: u32) -> Vec<u16> {
+    let paths = c.registry.with_entry(node_id, |e| e.record.attributes.keys().cloned().collect::<Vec<_>>());
+    let endpoints: std::collections::BTreeSet<u16> = paths.unwrap_or_default().iter()
+        .filter_map(|p| parse_attribute_path(p).ok())
+        .filter(|p| p.cluster == Some(cluster))
+        .filter_map(|p| p.endpoint)
+        .collect();
+    endpoints.into_iter().collect()
 }
 
 pub async fn device_command(c: &MatterController, args: &Map<String, Value>) -> Result<Value, CommandError> {

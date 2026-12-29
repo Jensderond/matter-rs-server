@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 matter-rs-wire = { path = "../wire" }
+matter-rs-gen = { path = "../gen" }
 serde.workspace = true
 serde_json.workspace = true
 chrono = "0.4"

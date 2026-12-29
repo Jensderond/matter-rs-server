@@ -42,6 +42,7 @@ pub struct MatterController {
     pub(crate) label_locked: bool,
     pub(crate) label_owner: Mutex<Option<ConnId>>,
     pub(crate) log: Arc<dyn LogLevels>,
+    pub(crate) atomic_writes: commands::atomic_write::OpenWrites,
 }
 
 impl MatterController {
@@ -68,6 +69,7 @@ impl MatterController {
             config: Mutex::new(config), config_write: tokio::sync::Mutex::new(()),
             alloc_lock: tokio::sync::Mutex::new(()),
             events, history, label_locked, label_owner: Mutex::new(None), log,
+            atomic_writes: Default::default(),
         });
 
         // Kick off supervisors for every already-commissioned node.
@@ -176,6 +178,7 @@ impl Controller for MatterController {
             "device_command" => commands::interaction::device_command(self, args).await,
             "read" => commands::raw_interaction::read(self, args).await,
             "batched_device_commands" => commands::raw_interaction::batched_device_commands(self, args).await,
+            "write_atomic_attribute" => commands::atomic_write::write_atomic_attribute(self, args).await,
             "parse_onboarding_payload" => commands::onboarding::parse_onboarding_payload(self, args),
             "commission_with_code" => commands::commissioning::commission_with_code(self, args).await,
             "commission_on_network" => commands::commissioning::commission_on_network(self, args).await,

@@ -226,7 +226,7 @@ fn schedule(cmd: &CommandMessage) -> Schedule {
         | "parse_onboarding_payload" => Schedule::Inline,
 
         "device_command" | "batched_device_commands" | "read_attribute" | "read"
-        | "write_attribute" | "interview_node"
+        | "write_attribute" | "write_atomic_attribute" | "interview_node"
         | "remove_node" | "open_commissioning_window" | "get_matter_fabrics"
         | "remove_matter_fabric" | "set_acl_entry" | "set_node_binding" => {
             match cmd.args.get("node_id").and_then(serde_json::Value::as_u64) {

@@ -7,6 +7,7 @@ pub mod interaction;
 pub mod misc;
 pub mod onboarding;
 pub mod raw_interaction;
+pub mod atomic_write;
 pub mod nodes;
 
 use serde_json::{Map, Value};
