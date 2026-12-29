@@ -122,6 +122,7 @@ impl std::fmt::Display for Report {
         writeln!(f)?;
         match &self.wrote {
             Some(path) => write!(f, "wrote {}", path.display()),
+            None if !self.ok() => write!(f, "a check failed — nothing written"),
             None => write!(f, "dry run — nothing written (pass --write to migrate)"),
         }
     }
@@ -141,7 +142,7 @@ pub enum MigrateError {
          It cannot be migrated yet, also not after updating matterjs-server; nothing was written"
     )]
     OldRootKeyIdentifier,
-    #[error("--from and --to are the same directory")]
+    #[error("the source and the destination are the same directory")]
     SamePath,
     #[error("writing {path}: {source}")]
     Write {
@@ -278,6 +279,15 @@ pub fn run(opts: &Options) -> Result<Report, MigrateError> {
     let nodes = crate::convert::plan_nodes(&db, &root_public_key)?;
     let mut config = crate::convert::config_from(&source, &nodes);
     let mut warnings = node_warnings(&db, &nodes);
+    // matter.js removes its lock on a clean stop. A leftover one says little about
+    // whether that process still runs, certainly from another container.
+    if opts.from.join(&namespace).join("matter.lock").exists() {
+        warnings.push(
+            "matterjs-server is still running on this store, or was killed. Stop it before the new server \
+             starts: two controllers with the same identity disturb each other."
+                .to_string(),
+        );
+    }
     match open_source_config(&opts.from) {
         Ok(None) => {}
         Ok(Some(source_config)) => {

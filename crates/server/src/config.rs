@@ -33,6 +33,11 @@ pub struct Config {
     #[arg(long = "storage-path", env = "STORAGE_PATH", default_value_os_t = default_storage_path())]
     pub storage_path: PathBuf,
 
+    /// The storage directory of a matterjs-server. On the first start, its fabric
+    /// is imported into --storage-path; once that has a fabric this does nothing.
+    #[arg(long = "import-matterjs", env = "IMPORT_MATTERJS", value_name = "DIR")]
+    pub import_matterjs: Option<PathBuf>,
+
     #[arg(long = "vendorid", env = "VENDOR_ID", default_value_t = 0xFFF1)]
     pub vendor_id: u16,
 
@@ -100,6 +105,7 @@ mod tests {
         "PORT",
         "LISTEN_ADDRESS",
         "STORAGE_PATH",
+        "IMPORT_MATTERJS",
         "VENDOR_ID",
         "FABRIC_ID",
         "LOG_LEVEL",

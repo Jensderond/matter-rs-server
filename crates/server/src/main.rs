@@ -5,7 +5,7 @@ use clap::Parser;
 
 use matter_rs_controller::stack_api::{Stack, StackEvent};
 use matter_rs_controller::storage::{normalize_fabric_label, Storage};
-use matter_rs_server::{config::Config, http, logging};
+use matter_rs_server::{config::Config, http, import, logging};
 use socket2::{Domain, Protocol, Socket, Type};
 
 /// How long the Matter stack gets to establish (or load) the fabric identity
@@ -102,6 +102,12 @@ async fn main() {
         if !storage_dir_existed {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&config.storage_path, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    if let Some(source) = &config.import_matterjs {
+        if let Err(e) = import::import_once(source, &config.storage_path) {
+            fatal(&e);
         }
     }
 

@@ -16,6 +16,8 @@ path = "src/main.rs"
 matter-rs-wire = { path = "../wire" }
 matter-rs-controller = { path = "../controller" }
 matter-rs-stack = { path = "../stack" }
+# `--import-matterjs`. The tool's library sits on controller and stack, like us.
+matter-rs-migrate = { path = "../migrate" }
 tokio.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4", features = ["derive", "env"] }
