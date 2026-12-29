@@ -1,16 +1,20 @@
 //! Plain-JSON storage under --storage-path. All writes atomic (tmp + rename,
 //! same directory). server.json / config.json carry key material -> 0600;
 //! sessions/ (written by rs-matter) holds CASE shared secrets -> 0700.
-//! nodes/<id>.json holds the served attribute cache verbatim.
+//! nodes/<id>.json holds the served attribute cache verbatim, icd/<id>.json the key
+//! that a battery device signs its Check-Ins with -> 0600 (see [`crate::icd`]).
 
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-mod b64 {
+use crate::icd::Icd;
+
+pub(crate) mod b64 {
     use base64::Engine as _;
     use serde::{Deserialize, Deserializer, Serializer};
     pub fn serialize<S: Serializer>(v: &Vec<u8>, s: S) -> Result<S::Ok, S::Error> {
@@ -121,7 +125,7 @@ pub struct NodeRecord {
     pub attributes: serde_json::Map<String, Value>,
 }
 
-pub struct Storage { root: PathBuf }
+pub struct Storage { root: PathBuf, icd: Arc<Icd> }
 
 impl Storage {
     pub fn open(root: &Path) -> io::Result<Self> {
@@ -139,10 +143,14 @@ impl Storage {
                 tracing::warn!("could not restrict {sessions:?} to its owner, and it holds session secrets: {e}");
             }
         }
-        Ok(Self { root: root.to_path_buf() })
+        Ok(Self { root: root.to_path_buf(), icd: Arc::new(Icd::new(root.join("icd"))) })
     }
 
     pub fn root(&self) -> &Path { &self.root }
+
+    /// What is known about the nodes that sleep. It follows the node files: loading,
+    /// saving and deleting one updates it.
+    pub fn icd(&self) -> &Arc<Icd> { &self.icd }
 
     /// Three-state on purpose: `Ok(None)` ONLY when server.json does not exist.
     /// An unreadable or unparseable file is an `Err`, never `None` — a caller
@@ -182,7 +190,10 @@ impl Storage {
         for e in entries.flatten() {
             if e.path().extension().is_some_and(|x| x == "json") {
                 match read_json::<NodeRecord>(&e.path()) {
-                    Some(rec) => out.push(rec),
+                    Some(rec) => {
+                        self.icd.set_attributes(rec.node_id, &rec.attributes);
+                        out.push(rec);
+                    }
                     None => tracing::warn!("skipping unparseable node file {:?}", e.path()),
                 }
             }
@@ -191,9 +202,11 @@ impl Storage {
         out
     }
     pub fn save_node(&self, rec: &NodeRecord) -> io::Result<()> {
+        self.icd.set_attributes(rec.node_id, &rec.attributes);
         write_json_atomic(&self.root.join("nodes").join(format!("{}.json", rec.node_id)), rec, false)
     }
     pub fn delete_node(&self, node_id: u64) -> io::Result<()> {
+        self.icd.remove(node_id);
         let p = self.root.join("nodes").join(format!("{node_id}.json"));
         if p.exists() { std::fs::remove_file(p) } else { Ok(()) }
     }
@@ -239,7 +252,7 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
 /// aimed at *different* files, which no single lock does.
 static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T, secret: bool) -> io::Result<()> {
+pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T, secret: bool) -> io::Result<()> {
     // No unwraps on the boot path: a path without a parent or a final component
     // cannot be written atomically here, and that has to surface as an error
     // rather than a panic even though every caller passes a well-formed path.

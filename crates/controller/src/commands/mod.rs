@@ -3,6 +3,7 @@
 pub mod commissioning;
 pub mod credentials;
 pub mod fabrics;
+pub mod icd;
 pub mod interaction;
 pub mod misc;
 pub mod nodes;

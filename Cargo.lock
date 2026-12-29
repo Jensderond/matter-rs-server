@@ -1537,6 +1537,7 @@ dependencies = [
  "base64",
  "chrono",
  "matter-rs-wire",
+ "rand 0.10.5",
  "serde",
  "serde_json",
  "tempfile",

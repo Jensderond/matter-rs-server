@@ -1,17 +1,14 @@
-//! Vendor names, loglevel get/set, and the honest ICD/OTA stubs.
+//! Vendor names, loglevel get/set, and the honest OTA stubs.
 //!
-//! ICD (Intermittently Connected Device) support and OTA (over-the-air)
-//! update support are not implemented by this controller. Rather than
-//! silently no-op or fake success, these handlers report their true state:
-//! ICD queries return "not registered / not supported", and `update_node`
-//! fails with an explicit "OTA is disabled" error. This keeps the 31-command
+//! OTA (over-the-air) update support is not implemented by this controller.
+//! Rather than silently no-op or fake success, `update_node` fails with an
+//! explicit "OTA is disabled" error. This keeps the 31-command
 //! surface fully routed (never falling through to "Unknown command") while
 //! being honest about what isn't backed by real functionality.
 
 use serde_json::{json, Map, Value};
 
 use matter_rs_wire::error::ServerErrorCode;
-use matter_rs_wire::node::IcdState;
 
 use crate::api::CommandError;
 use crate::commands::{err, require_u64};
@@ -39,18 +36,6 @@ pub async fn set_loglevel(c: &MatterController, args: &Map<String, Value>) -> Re
     c.log.set(args.get("console_loglevel").and_then(Value::as_str),
               args.get("file_loglevel").and_then(Value::as_str));
     get_loglevel(c, args).await
-}
-
-pub async fn icd_state(c: &MatterController, args: &Map<String, Value>) -> Result<Value, CommandError> {
-    let node_id = require_u64(args, "node_id")?;
-    c.ensure_node(node_id)?;
-    Ok(serde_json::to_value(IcdState::not_registered()).unwrap())
-}
-
-pub async fn resync_icd(c: &MatterController, args: &Map<String, Value>) -> Result<Value, CommandError> {
-    let node_id = require_u64(args, "node_id")?;
-    c.ensure_node(node_id)?;
-    Ok(Value::Null)
 }
 
 pub async fn check_node_update(c: &MatterController, args: &Map<String, Value>) -> Result<Value, CommandError> {
@@ -90,19 +75,6 @@ mod tests {
         let v = call(&r, "set_loglevel", json!({"console_loglevel": "debug"})).await.unwrap();
         // NopLog ignores sets; shape is what matters here
         assert!(v.get("console_loglevel").is_some());
-    }
-
-    #[tokio::test]
-    async fn icd_stubs() {
-        let r = rig_with_nodes(vec![node_record(5)]);
-        let v = call(&r, "get_icd_state", json!({"node_id": 5})).await.unwrap();
-        assert_eq!(v["supported"], false);
-        assert_eq!(v["registered"], false);
-        assert_eq!(v["operating_mode"], serde_json::Value::Null);
-        let v = call(&r, "resync_icd", json!({"node_id": 5})).await.unwrap();
-        assert_eq!(v, serde_json::Value::Null);
-        let e = call(&r, "get_icd_state", json!({"node_id": 9})).await.unwrap_err();
-        assert_eq!(e.details, "Node 9 does not exist");
     }
 
     #[tokio::test]
